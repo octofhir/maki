@@ -71,7 +71,7 @@ octofhir-canonical-manager = { version = "0.2.11", default-features = false, fea
 # Testing
 criterion = { version = "0.8", features = ["html_reports"] }
 insta = { version = "1.48", features = ["yaml"] }
-assert_cmd = "2"
+assert_cmd = "2.2"
 predicates = "3.1"
 tempfile = "3.27"
 

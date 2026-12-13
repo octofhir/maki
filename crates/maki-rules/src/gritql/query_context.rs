@@ -764,10 +764,7 @@ impl Matcher<FshQueryContext> for FshNodePattern {
         let Some(node) = binding.singleton() else {
             return Ok(false);
         };
-        if node.kind() != self.kind {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(node.kind() == self.kind)
     }
 }
 

@@ -2651,13 +2651,8 @@ impl<'a> Parser<'a> {
         }
 
         // Should see contentreference keyword
-        if peek_pos >= self.tokens.len()
-            || self.tokens[peek_pos].kind != FshSyntaxKind::ContentreferenceKw
-        {
-            return false;
-        }
-
-        true
+        peek_pos < self.tokens.len()
+            && self.tokens[peek_pos].kind == FshSyntaxKind::ContentreferenceKw
     }
 
     /// Parse addCRElementRule: * path CARD flags* contentreference REF STRING STRING?

@@ -459,7 +459,7 @@ Results are saved to `target/criterion/` with detailed HTML reports.
 cargo test --workspace
 
 # Run integration tests
-cargo test --test integration_test
+cargo test -p maki-cli --test workflow
 
 # Run specific crate tests
 cargo test --package maki-core

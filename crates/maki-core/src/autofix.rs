@@ -1082,11 +1082,7 @@ impl DefaultAutofixEngine {
 
         // Simple keyword fixes
         let safe_keywords = ["true", "false", "null", "undefined"];
-        if safe_keywords.contains(&replacement.trim()) {
-            return true;
-        }
-
-        false
+        safe_keywords.contains(&replacement.trim())
     }
 
     /// Check for dangerous replacement patterns

@@ -36,7 +36,7 @@ num_cpus = "1.17"
 indicatif = "0.18"
 
 [dev-dependencies]
-assert_cmd = "2.2"
-predicates = "3.1"
+assert_cmd.workspace = true
+predicates.workspace = true
 tempfile = "3.27"
 serial_test = "4.0"

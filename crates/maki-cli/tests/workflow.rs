@@ -1,6 +1,4 @@
-#![allow(deprecated)]
-
-use assert_cmd::Command;
+use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::fs;
 use tempfile::TempDir;
@@ -12,7 +10,7 @@ fn test_full_workflow() {
     let project_dir = temp.path();
 
     // 1. Initialize config
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.current_dir(project_dir)
         .arg("config")
         .arg("init")
@@ -32,7 +30,7 @@ Description: "A test value set"
     fs::write(project_dir.join("test.fsh"), fsh_content).unwrap();
 
     // 3. Run lint
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.current_dir(project_dir)
         .arg("lint")
         .arg("test.fsh")
@@ -45,7 +43,7 @@ Description: "A test value set"
 /// Test listing rules
 #[test]
 fn test_rules_command() {
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.arg("rules")
         .assert()
         .success()
@@ -55,7 +53,7 @@ fn test_rules_command() {
 /// Test detailed rules listing
 #[test]
 fn test_rules_detailed() {
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.arg("rules")
         .arg("--detailed")
         .assert()
@@ -66,7 +64,7 @@ fn test_rules_detailed() {
 /// Test rules filtering by category
 #[test]
 fn test_rules_category_filter() {
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.arg("rules")
         .arg("--category")
         .arg("documentation")
@@ -80,7 +78,7 @@ fn test_config_init() {
     let temp = TempDir::new().unwrap();
     let project_dir = temp.path();
 
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.current_dir(project_dir)
         .arg("config")
         .arg("init")
@@ -114,7 +112,7 @@ fn test_lint_multiple_files() {
     }
 
     // Lint all files
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.current_dir(project_dir)
         .arg("lint")
         .arg("test1.fsh")
@@ -129,7 +127,7 @@ fn test_lint_multiple_files() {
 /// Test help command
 #[test]
 fn test_help() {
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.arg("--help")
         .assert()
         .success()
@@ -139,7 +137,7 @@ fn test_help() {
 /// Test version command
 #[test]
 fn test_version() {
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.arg("--version")
         .assert()
         .success()
@@ -163,7 +161,7 @@ fn test_lint_directory() {
     }
 
     // Lint directory
-    let mut cmd = Command::cargo_bin("maki").unwrap();
+    let mut cmd = cargo_bin_cmd!("maki");
     cmd.current_dir(project_dir)
         .arg("lint")
         .arg("fsh/")

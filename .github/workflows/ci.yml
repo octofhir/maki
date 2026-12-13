@@ -99,7 +99,7 @@ jobs:
         run: cargo build
 
       - name: Run integration tests
-        run: cargo test --test integration_test --verbose
+        run: cargo test -p maki-cli --test workflow --verbose
 
   benchmark:
     name: Benchmarks

@@ -236,7 +236,7 @@ cargo test --package maki-cli
 cargo test test_name
 
 # Run integration tests
-cargo test --test integration_test
+cargo test -p maki-cli --test workflow
 
 # Run tests with output
 cargo test -- --nocapture
