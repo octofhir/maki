@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Publish `maki-core` independently at 0.0.7 with `BuildOrchestrator::build_offline`
+  for projects using an existing canonical store. The CLI version is unchanged.
+
 ## [0.0.6] - 2026-11-04
 
 ### Changed

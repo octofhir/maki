@@ -266,23 +266,45 @@ impl BuildOrchestrator {
 
     /// Run the complete build pipeline with two-phase export
     pub async fn build(&self) -> std::result::Result<BuildResult, BuildError> {
+        self.build_inner(crate::canonical::create_default_maki_config(true), false)
+            .await
+    }
+
+    /// Build using only packages already installed in the supplied canonical store.
+    /// Missing core or dependency versions are errors, even when HTTP is enabled.
+    pub async fn build_offline(
+        &self,
+        store: crate::canonical::CanonicalManagerConfig,
+    ) -> Result<BuildResult, BuildError> {
+        self.build_inner(store, true).await
+    }
+
+    async fn build_inner(
+        &self,
+        store: crate::canonical::CanonicalManagerConfig,
+        offline: bool,
+    ) -> Result<BuildResult, BuildError> {
+        let build = self
+            .config
+            .build
+            .as_ref()
+            .ok_or(BuildError::NoConfiguration)?;
+        if offline && build.fhir_version.is_empty() {
+            return Err(BuildError::ConfigError(
+                "Offline builds require a FHIR version".into(),
+            ));
+        }
         info!("🚀 Starting MAKI build...");
         info!("Step 1: Initializing canonical package manager...");
 
         // Create canonical session for FHIR package resolution
         use crate::canonical::{
             CanonicalFacade, CanonicalLoaderError, CanonicalOptions, FhirRelease,
-            create_default_maki_config,
         };
 
-        // Create optimized FcmConfig using shared helper (uses ~/.maki storage)
-        info!("Step 1a: Creating FcmConfig...");
-        let fcm_config = create_default_maki_config(true); // Enable metrics for build
-
-        info!("Step 1b: Configuring CanonicalOptions...");
         let options = CanonicalOptions {
-            config: Some(fcm_config), // Pass our optimized config
-            auto_install_core: true,  // Auto-install FHIR core packages based on fhirVersion
+            config: Some(store),
+            auto_install_core: !offline,
             quick_init: true, // Prefer fast initialization; defer heavy indexing unless needed
             ..Default::default()
         };
@@ -295,27 +317,29 @@ impl BuildOrchestrator {
 
         // Parse FHIR version from config
         info!("Step 2: Parsing FHIR versions from config...");
-        #[allow(clippy::unnecessary_filter_map)]
-        let fhir_releases: Vec<FhirRelease> = self
-            .build_config()
+        let fhir_releases: Vec<FhirRelease> = build
             .fhir_version
             .iter()
-            .filter_map(|v| {
+            .map(|v| {
                 // Parse version string like "4.0.1" to FhirRelease
                 if v.starts_with("4.0") {
-                    Some(FhirRelease::R4)
+                    Ok(FhirRelease::R4)
                 } else if v.starts_with("4.3") || v.starts_with("4.1") {
-                    Some(FhirRelease::R4B)
+                    Ok(FhirRelease::R4B)
                 } else if v.starts_with("5.0") {
-                    Some(FhirRelease::R5)
+                    Ok(FhirRelease::R5)
                 } else if v.starts_with("6.0") {
-                    Some(FhirRelease::R6)
+                    Ok(FhirRelease::R6)
+                } else if offline {
+                    Err(BuildError::ConfigError(format!(
+                        "Unsupported FHIR version: {v}"
+                    )))
                 } else {
                     warn!("Unknown FHIR version: {}, defaulting to R4", v);
-                    Some(FhirRelease::R4)
+                    Ok(FhirRelease::R4)
                 }
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         let fhir_releases = if fhir_releases.is_empty() {
             warn!("No FHIR version specified in config, defaulting to R4");
@@ -333,6 +357,45 @@ impl BuildOrchestrator {
                 .join(", ")
         );
 
+        let dependencies = self.config.all_dependencies();
+        if offline {
+            use crate::config::DependencyVersion;
+            let installed: std::collections::HashSet<_> = facade
+                .list_packages()
+                .await
+                .map_err(|e| {
+                    BuildError::ExportError(format!("Cannot read installed packages: {e}"))
+                })?
+                .into_iter()
+                .collect();
+            let core = fhir_releases
+                .iter()
+                .zip(&build.fhir_version)
+                .map(|(release, version)| {
+                    format!(
+                        "hl7.fhir.{}.core@{version}",
+                        release.label().to_ascii_lowercase()
+                    )
+                });
+            let declared = dependencies.iter().map(|(id, version)| {
+                let (DependencyVersion::Simple(v) | DependencyVersion::Complex { version: v, .. }) =
+                    version;
+                format!("{id}@{v}")
+            });
+            let mut missing: Vec<_> = core
+                .chain(declared)
+                .filter(|id| !installed.contains(id))
+                .collect();
+            if !missing.is_empty() {
+                missing.sort();
+                missing.dedup();
+                return Err(BuildError::ConfigError(format!(
+                    "Missing offline packages: {}",
+                    missing.join(", ")
+                )));
+            }
+        }
+
         // Create session ONCE for both installation and resolution
         info!("Step 3: Creating FHIR package resolution session (this may take a moment)...");
         let session = Arc::new(facade.session(fhir_releases).await.map_err(|e| {
@@ -341,9 +404,9 @@ impl BuildOrchestrator {
         info!("Step 3: ✓ Session created successfully");
 
         // Install dependencies using the SAME session
-        // Use all_dependencies() to merge top-level and build-section dependencies
-        let dependencies = self.config.all_dependencies();
-        if !dependencies.is_empty() {
+        if offline {
+            info!("Step 4: Using installed packages offline");
+        } else if !dependencies.is_empty() {
             info!(
                 "Step 4: Installing {} dependencies from config...",
                 dependencies.len()
@@ -2851,6 +2914,72 @@ mod tests {
             ..Default::default()
         });
         config
+    }
+
+    #[tokio::test]
+    async fn offline_build_reports_missing_versions_without_contacting_registry() {
+        let temp = TempDir::new().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut store = crate::canonical::CanonicalManagerConfig::test_config(temp.path());
+        store.registry.url = format!("{}/", server.uri());
+        let mut config = create_test_config();
+        config.dependencies = Some(HashMap::from([(
+            "example.ig".into(),
+            crate::config::DependencyVersion::Simple("1.2.3".into()),
+        )]));
+        let error = BuildOrchestrator::new(config, BuildOptions::default())
+            .build_offline(store)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("example.ig@1.2.3, hl7.fhir.r4.core@4.0.1"),
+            "{error}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn offline_build_exports_from_local_store_without_registry_requests() {
+        let temp = TempDir::new().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut store = crate::canonical::CanonicalManagerConfig::test_config(temp.path());
+        store.registry.url = format!("{}/", server.uri());
+
+        let package = temp.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"hl7.fhir.r4.core","version":"4.0.1","fhirVersions":["4.0.1"]}"#,
+        )
+        .unwrap();
+        let manager = octofhir_canonical_manager::CanonicalManager::new(store.clone())
+            .await
+            .unwrap();
+        manager.load_from_directory(&package, None).await.unwrap();
+        drop(manager);
+
+        let input_dir = temp.path().join("input/fsh");
+        std::fs::create_dir_all(&input_dir).unwrap();
+        std::fs::write(
+            input_dir.join("test.fsh"),
+            "CodeSystem: Colors\nId: colors\n* #red \"Red\"\n",
+        )
+        .unwrap();
+        let options = BuildOptions {
+            input_dir,
+            output_dir: temp.path().join("fsh-generated"),
+            use_cache: false,
+            ..Default::default()
+        };
+        let result = BuildOrchestrator::new(create_test_config(), options)
+            .build_offline(store)
+            .await
+            .unwrap();
+        assert_eq!(result.stats.code_systems, 1);
+        assert!(!result.stats.has_errors());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
