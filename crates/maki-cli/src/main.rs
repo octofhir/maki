@@ -12,10 +12,12 @@ use std::io;
 use std::path::PathBuf;
 use tracing::error;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser)]
 #[command(name = "maki")]
 #[command(about = "MAKI: High-performance FSH CLI for linting, formatting, and building")]
-#[command(version = maki_core::VERSION)]
+#[command(version = VERSION)]
 #[command(
     long_about = "MAKI is a fast, extensible toolkit for FHIR Shorthand (FSH) projects.\n\
 It provides comprehensive linting, formatting, and (soon) build capabilities for Implementation Guides.\n\
@@ -722,7 +724,7 @@ async fn run_command(cli: Cli) -> Result<()> {
 
         Some(Commands::Version { detailed }) => {
             if detailed {
-                println!("maki {}", maki_core::VERSION);
+                println!("maki {VERSION}");
                 println!("Build information:");
                 println!("  Target: {}", std::env::consts::ARCH);
                 println!("  OS: {}", std::env::consts::OS);
@@ -734,7 +736,7 @@ async fn run_command(cli: Cli) -> Result<()> {
                     println!("  Profile: {profile}");
                 }
             } else {
-                println!("{}", maki_core::VERSION);
+                println!("{VERSION}");
             }
             Ok(())
         }

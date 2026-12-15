@@ -181,7 +181,7 @@ impl OutputFormatter {
                 "tool": {
                     "driver": {
                         "name": "maki",
-                        "version": maki_core::VERSION,
+                        "version": crate::VERSION,
                         "informationUri": "https://github.com/octofhir/maki"
                     }
                 },
