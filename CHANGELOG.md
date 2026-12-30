@@ -7,12 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.7] - 2026-12-30
+## [0.0.8] - 2026-12-30
 
 ### Changed
 - Speed up large FSH exports by reusing parsed definitions, indexing local resources
   by name and calculating source locations once per file.
-- Ship the CLI with independently versioned `maki-core` 0.0.8.
+- Use one workspace version for the CLI, `maki-core` and all other crates.
 
 ### Fixed
 - Resolve aliases and external parents and preserve inherited cardinalities.

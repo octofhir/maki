@@ -173,6 +173,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Verify all crates share the CLI version
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e '[.packages[].version] | unique | length == 1'
       - name: Check standalone libraries
         run: |
           cargo check --locked -p maki-core --lib --no-default-features

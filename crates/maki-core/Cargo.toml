@@ -1,6 +1,6 @@
 [package]
 name = "maki-core"
-version = "0.0.8"
+version.workspace = true
 exclude = ["**/*.bak"]
 edition.workspace = true
 authors.workspace = true

@@ -68,6 +68,8 @@ jobs:
           # Update version in workspace Cargo.toml
           sed -i "0,/^version = \".*\"/s//version = \"$NEW_VERSION\"/" Cargo.toml
 
+          sed -i "s/tag = \"v$CURRENT_VERSION\"/tag = \"v$NEW_VERSION\"/g" README.md crates/maki-core/README.md
+
           # Refresh the tracked lockfile so it carries the new member versions
           cargo update --workspace
 
@@ -84,7 +86,7 @@ jobs:
 
       - name: Commit version bump
         run: |
-          git add Cargo.toml Cargo.lock crates/*/Cargo.toml CHANGELOG.md
+          git add Cargo.toml Cargo.lock crates/*/Cargo.toml CHANGELOG.md README.md crates/maki-core/README.md
           git commit -m "chore: bump version to ${{ steps.bump.outputs.new_version }} [ci skip]"
           git push origin main
 

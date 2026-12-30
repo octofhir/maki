@@ -1,7 +1,13 @@
 # maki-core
 
 MAKI parses FHIR Shorthand (FSH) and exports FHIR resources from projects.
-Use `maki-core = "0.0.7"` for the full library. Set `default-features = false`
+All Maki crates share the CLI version. To use the full library from GitHub:
+
+```toml
+maki-core = { git = "https://github.com/octofhir/maki", tag = "v0.0.8" }
+```
+
+Set `default-features = false`
 to use the parser without the `project` feature and its package manager.
 
 ## Build a project offline
