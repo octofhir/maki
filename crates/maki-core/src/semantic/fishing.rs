@@ -221,6 +221,8 @@ impl ResourceType {
 pub struct Package {
     /// Exported resources indexed by canonical URL
     resources: HashMap<String, Arc<JsonValue>>,
+    // Multiple versions can share a name. Prefer the latest local insertion.
+    definitions: HashMap<String, Vec<String>>,
 }
 
 impl Package {
@@ -231,7 +233,25 @@ impl Package {
 
     /// Add an exported resource to the package
     pub fn add_resource(&mut self, canonical_url: String, resource: JsonValue) {
+        if let Some(previous) = self.resources.get(&canonical_url)
+            && let Some(name) = previous.get("name").and_then(JsonValue::as_str)
+            && let Some(urls) = self.definitions.get_mut(name)
+        {
+            urls.retain(|url| url != &canonical_url);
+        }
+        if resource.get("resourceType").and_then(JsonValue::as_str) == Some("StructureDefinition")
+            && let Some(name) = resource.get("name").and_then(JsonValue::as_str)
+        {
+            self.definitions
+                .entry(name.to_owned())
+                .or_default()
+                .push(canonical_url.clone());
+        }
         self.resources.insert(canonical_url, Arc::new(resource));
+    }
+
+    pub(crate) fn definition_by_name(&self, name: &str) -> Option<Arc<JsonValue>> {
+        self.fish(self.definitions.get(name)?.last()?)
     }
 
     /// Fish for a resource in the package
@@ -936,6 +956,25 @@ fn camel_to_kebab(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::Location;
+
+    #[test]
+    fn local_definition_index_tracks_replacements() {
+        let mut package = Package::new();
+        let sd = serde_json::json!({"name":"Foo","resourceType":"StructureDefinition"});
+        package.add_resource("a".into(), sd.clone());
+        package.add_resource("b".into(), sd);
+        package.add_resource(
+            "b".into(),
+            serde_json::json!({"name":"Foo","resourceType":"ValueSet"}),
+        );
+        assert_eq!(package.definition_by_name("Foo"), package.fish("a"));
+        package.add_resource(
+            "a".into(),
+            serde_json::json!({"name":"Bar","resourceType":"StructureDefinition"}),
+        );
+        assert!(package.definition_by_name("Foo").is_none());
+        assert_eq!(package.definition_by_name("Bar"), package.fish("a"));
+    }
 
     fn create_test_resource(id: &str, name: &str, resource_type: ResourceType) -> FhirResource {
         FhirResource {

@@ -136,17 +136,21 @@ fn is_definition_kind(kind: FshSyntaxKind) -> bool {
 /// reports column 0 (the `*`) regardless of where `^designation` lands within
 /// the line.
 fn column_of(node: &FshSyntaxNode) -> usize {
-    let root = node.ancestors().last().unwrap_or_else(|| node.clone());
-    let text = root.text().to_string();
-    let offset: usize = node.text_range().start().into();
-    let cap = offset.min(text.len());
-    let prefix = &text[..cap];
-    let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let line_text = &text[line_start..];
-    line_text
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .count()
+    // Only the current line matters. Rendering the whole root for every
+    // rule makes export quadratic in the size of a single FSH file.
+    let mut token = node.first_token().and_then(|t| t.prev_token());
+    let mut indent = 0;
+    while let Some(t) = token {
+        for byte in t.text().bytes().rev() {
+            match byte {
+                b'\n' | b'\r' => return indent,
+                b' ' | b'\t' => indent += 1,
+                _ => indent = 0,
+            }
+        }
+        token = t.prev_token();
+    }
+    indent
 }
 
 /// Join an inherited path prefix with a literal child path per FSH rule:
@@ -2357,6 +2361,17 @@ impl AstNode for ContainsRule {
     }
 }
 
+/// A slice declared by an FSH `contains` rule, with its own bounds and flags.
+/// For an unnamed type, `extension_type` and `name` are identical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainsItem {
+    pub extension_type: String,
+    pub name: String,
+    pub min: Option<u32>,
+    pub max: Option<String>,
+    pub flags: Vec<FlagValue>,
+}
+
 impl ContainsRule {
     pub fn path(&self) -> Option<Path> {
         // The path is the previous sibling of the rule node, not a child
@@ -2384,63 +2399,62 @@ impl ContainsRule {
     /// Example: "ExtType named sliceName 0..1" → [("ExtType", "sliceName")]
     /// Example: "ExtType 0..1" → [("ExtType", "ExtType")]
     pub fn items_with_types(&self) -> Vec<(String, String)> {
-        let text = self.syntax.text().to_string();
+        self.slice_items()
+            .into_iter()
+            .map(|item| (item.extension_type, item.name))
+            .collect()
+    }
 
-        // Remove "contains" keyword and clean up whitespace/newlines
-        let after_contains = text
-            .trim_start()
-            .strip_prefix("contains")
-            .unwrap_or(&text)
-            .trim();
-
-        // Clean up the text - replace newlines with spaces and normalize whitespace
-        let cleaned_text = after_contains.replace(['\n', '\r'], " ");
-
-        // Split by "and" keyword and extract item names
-        cleaned_text
-            .split("and")
-            .filter_map(|item| {
-                let item = item.trim();
-
-                // Handle "ExtType named sliceName" format
-                if let Some(named_pos) = item.find(" named ") {
-                    let ext_type = item[..named_pos].trim();
-                    let after_named = item[named_pos + 7..].trim(); // 7 = " named ".len()
-
-                    // Extract slice name (first word after "named", before cardinality/flags)
-                    let slice_name = after_named
-                        .split_whitespace()
-                        .next()
-                        .filter(|w| {
-                            !w.contains("..") && *w != "MS" && *w != "SU" && !w.starts_with("//")
-                        })
-                        .unwrap_or(ext_type);
-
-                    if !ext_type.is_empty() {
-                        Some((ext_type.to_string(), slice_name.to_string()))
-                    } else {
-                        None
-                    }
+    /// Read all slices in declaration order, preserving omitted bounds.
+    pub fn slice_items(&self) -> Vec<ContainsItem> {
+        // Split on tokens, never on the letters "and" inside a slice name.
+        let tokens: Vec<_> = self
+            .syntax
+            .children_with_tokens()
+            .filter_map(|child| child.into_token())
+            .filter(|t| {
+                !t.kind().is_trivia()
+                    && !matches!(t.kind(), FshSyntaxKind::ContainsKw | FshSyntaxKind::Newline)
+            })
+            .collect();
+        tokens
+            .split(|t| t.kind() == FshSyntaxKind::AndKw)
+            .filter_map(|group| {
+                let mut parts = group.iter().peekable();
+                let extension_type = parts.next()?.text().to_string();
+                let name = if parts
+                    .next_if(|t| t.kind() == FshSyntaxKind::NamedKw)
+                    .is_some()
+                {
+                    parts.next()?.text().to_string()
                 } else {
-                    // No "named" - extension type is also the slice name
-                    let words: Vec<&str> = item.split_whitespace().collect();
-                    if let Some(first_word) = words.first() {
-                        let first_word = first_word.trim();
-                        // Skip cardinality patterns and flags
-                        if !first_word.is_empty()
-                            && !first_word.contains("..")
-                            && first_word != "MS"
-                            && first_word != "SU"
-                            && !first_word.starts_with("//")
-                        {
-                            Some((first_word.to_string(), first_word.to_string()))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
+                    extension_type.clone()
+                };
+                let min = parts
+                    .next_if(|t| t.kind() == FshSyntaxKind::Integer)
+                    .and_then(|t| t.text().parse().ok());
+                let max = if parts
+                    .next_if(|t| t.kind() == FshSyntaxKind::Range)
+                    .is_some()
+                {
+                    parts
+                        .next_if(|t| {
+                            matches!(t.kind(), FshSyntaxKind::Integer | FshSyntaxKind::Asterisk)
+                        })
+                        .map(|t| t.text().to_string())
+                } else {
+                    None
+                };
+                let flags = parts
+                    .filter_map(|t| FlagValue::from_syntax_kind(t.kind()))
+                    .collect();
+                Some(ContainsItem {
+                    extension_type,
+                    name,
+                    min,
+                    max,
+                    flags,
+                })
             })
             .collect()
     }
@@ -3502,10 +3516,10 @@ impl AstNode for CardinalityNode {
 impl CardinalityNode {
     /// Get the minimum cardinality value
     pub fn min(&self) -> Option<u32> {
-        // Find the first number token
         self.syntax
             .children_with_tokens()
             .filter_map(|child| child.into_token())
+            .take_while(|token| token.kind() != FshSyntaxKind::Range)
             .find(|token| token.kind() == FshSyntaxKind::Integer)
             .and_then(|token| token.text().parse().ok())
     }
@@ -3980,6 +3994,36 @@ mod path_inheritance_tests {
             .filter(|n| n.kind() == FshSyntaxKind::Path)
             .filter_map(Path::cast)
             .collect()
+    }
+
+    #[test]
+    fn indented_paths_after_unicode_and_crlf() {
+        let src = "Profile: Foo\r\nParent: Patient\r\nTitle: \"Имя\"\r\n* name MS\r\n\t* given MS\r\n* active MS\r\n";
+        let (root, _, _) = parse_fsh(src);
+        let paths = all_paths(&Document::cast(root).unwrap());
+        assert_eq!(
+            paths.iter().map(Path::as_string).collect::<Vec<_>>(),
+            ["name", "name.given", "active"]
+        );
+    }
+
+    #[test]
+    fn alias_names_include_sigil_and_oid() {
+        let src = "Alias: $vital-signs = http://example.org/vitals\nAlias: $2.16.840.1 = http://example.org/oid\n";
+        let (root, lex, parse) = parse_fsh(src);
+        assert!(lex.is_empty() && parse.is_empty());
+        let doc = Document::cast(root).unwrap();
+        let aliases: Vec<_> = doc
+            .aliases()
+            .map(|a| (a.name().unwrap(), a.value().unwrap()))
+            .collect();
+        assert_eq!(
+            aliases,
+            [
+                ("$vital-signs".into(), "http://example.org/vitals".into()),
+                ("$2.16.840.1".into(), "http://example.org/oid".into())
+            ]
+        );
     }
 
     #[test]

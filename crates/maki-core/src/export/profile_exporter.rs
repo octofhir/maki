@@ -98,7 +98,7 @@ fn canonical_resource_url_if_matches(
 }
 
 /// Convert CamelCase to kebab-case (e.g., "USCorePatient" -> "us-core-patient")
-fn camel_to_kebab(s: &str) -> String {
+pub(super) fn camel_to_kebab(s: &str) -> String {
     let mut result = String::new();
     let mut prev_was_lower = false;
 
@@ -332,6 +332,8 @@ pub enum ExportError {
 ///
 /// Transforms FSH Profile AST nodes into FHIR StructureDefinition resources.
 pub struct ProfileExporter {
+    // Per build, only for external parents. Never cache failures or local overrides.
+    parents: dashmap::DashMap<String, Arc<tokio::sync::OnceCell<StructureDefinition>>>,
     /// Session for resolving FHIR definitions
     session: Arc<DefinitionSession>,
     /// Path resolver for finding elements
@@ -418,6 +420,9 @@ impl ProfileExporter {
             if !ext_map.is_empty() {
                 debug!("Populated extension URL map with {} entries", ext_map.len());
             }
+            for alias in alias_table.get_all_aliases() {
+                ext_map.insert(alias.name.clone(), alias.url.clone());
+            }
             differential_generator.set_extension_url_map(ext_map);
         }
 
@@ -429,10 +434,100 @@ impl ProfileExporter {
             generate_snapshots: false, // Default OFF to match SUSHI
             alias_table,
             package,
+            parents: Default::default(),
             version,
             status,
             publisher,
         })
+    }
+
+    /// Rule processing uses slice-qualified paths as keys. FHIR keeps those
+    /// qualifiers in element.id, while element.path names the base field.
+    async fn finalize_element_paths(&self, sd: &mut StructureDefinition) {
+        let Some(diff) = sd.differential.as_mut() else {
+            return;
+        };
+        let mut choices = std::collections::HashMap::new();
+        // A local parent can be differential-only. Resolve typed spellings
+        // against the actual core schema, never by guessing from capitalization.
+        if diff.element.iter().any(|e| {
+            e.path
+                .split('.')
+                .skip(1)
+                .any(|part| part.bytes().any(|b| b.is_ascii_uppercase()))
+        }) && let Ok(base) = self
+            .session
+            .resolve(&format!(
+                "http://hl7.org/fhir/StructureDefinition/{}",
+                sd.type_field
+            ))
+            .await
+            && let Some(fields) = base
+                .content
+                .pointer("/snapshot/element")
+                .and_then(JsonValue::as_array)
+        {
+            for field in fields {
+                let Some(stem) = field["path"].as_str().and_then(|p| p.strip_suffix("[x]")) else {
+                    continue;
+                };
+                for ty in field["type"].as_array().into_iter().flatten() {
+                    if let Some(code) = ty["code"].as_str() {
+                        let mut suffix = code.to_owned();
+                        if let Some(first) = suffix.get_mut(..1) {
+                            first.make_ascii_uppercase();
+                        }
+                        choices.insert(format!("{stem}{suffix}"), code.to_owned());
+                    }
+                }
+            }
+        }
+        for element in &mut diff.element {
+            Self::canonicalize_element(element, &choices);
+        }
+        if let Some(snapshot) = &mut sd.snapshot {
+            for e in &mut snapshot.element {
+                if e.path.contains(':') {
+                    Self::canonicalize_element(e, &std::collections::HashMap::new());
+                }
+            }
+        }
+    }
+
+    fn canonicalize_element(
+        element: &mut ElementDefinition,
+        choices: &std::collections::HashMap<String, String>,
+    ) {
+        let key = element.id.as_deref().unwrap_or(&element.path);
+        if !key.contains(':') && choices.is_empty() {
+            return;
+        }
+        let mut path = String::new();
+        let mut id = String::new();
+        let mut parts = key.split('.').peekable();
+        while let Some(part) = parts.next() {
+            if !path.is_empty() {
+                path.push('.');
+                id.push('.');
+            }
+            let field = part.split(':').next().unwrap_or(part);
+            path.push_str(field);
+            if let Some(code) = choices.get(&path) {
+                path.truncate(path.len() - code.len());
+                path.push_str("[x]");
+                id.push_str(&field[..field.len() - code.len()]);
+                id.push_str("[x]:");
+                if parts.peek().is_none() {
+                    element.slice_name = Some(field.to_owned());
+                    if element.type_.is_none() {
+                        element.type_ = Some(vec![ElementDefinitionType::new(code.clone())]);
+                    }
+                }
+            }
+            id.push_str(part);
+        }
+        element.id = Some(id);
+        element.path = path;
     }
 
     /// Set whether to generate snapshots
@@ -535,6 +630,8 @@ impl ProfileExporter {
             structure_def.snapshot = None;
         }
 
+        self.finalize_element_paths(&mut structure_def).await;
+
         // 8. Validate exported structure
         self.validate_structure_definition(&structure_def)?;
 
@@ -605,29 +702,35 @@ impl ProfileExporter {
         &self,
         parent: &str,
     ) -> Result<StructureDefinition, ExportError> {
-        // Helper to decide if a resolved StructureDefinition is an unexpected Extension parent
-        let is_unexpected_extension = |sd: &StructureDefinition| -> bool {
-            sd.type_field == "Extension" && parent != "Extension"
-        };
-
-        debug!("Resolving parent: {}", parent);
-
-        // 0a. Check if parent is in locally exported Package (by name)
-        // This allows child profiles to find parent profiles exported earlier in the same build
-        {
+        // Local profiles may appear between dependency batches, including
+        // parents referenced through a canonical alias rather than a name.
+        let parent = self.alias_table.resolve_or_original(parent);
+        let local = {
             let package = self.package.read().await;
-            for resource_json in package.all_resources().values() {
-                if let Ok(sd) =
-                    serde_json::from_value::<StructureDefinition>((**resource_json).clone())
-                {
-                    // Check if name matches parent
-                    if sd.name == parent {
-                        debug!("Found parent '{}' in local Package", parent);
-                        return Ok(sd);
-                    }
-                }
-            }
+            package
+                .definition_by_name(parent)
+                .or_else(|| package.fish(parent))
+        };
+        if let Some(resource) = local
+            && let Ok(sd) =
+                <StructureDefinition as serde::Deserialize>::deserialize(resource.as_ref())
+        {
+            return Ok(sd);
         }
+        // Drop the map guard before awaiting a lookup. Each profile needs
+        // its own mutable copy of the unmodified parent.
+        let cell = self.parents.entry(parent.to_owned()).or_default().clone();
+        cell.get_or_try_init(|| self.resolve_external_parent(parent))
+            .await
+            .cloned()
+    }
+
+    async fn resolve_external_parent(
+        &self,
+        parent: &str,
+    ) -> Result<StructureDefinition, ExportError> {
+        let is_unexpected_extension =
+            |sd: &StructureDefinition| sd.type_field == "Extension" && parent != "Extension";
 
         // 0b. Fast path: Use find_profile_parent for case-insensitive search with Extension exclusion
         // This is optimized to search by id/name/url with proper package priority ordering
@@ -641,13 +744,7 @@ impl ProfileExporter {
             return Ok(sd);
         }
 
-        // 0c. Check if parent is an alias and resolve it to canonical URL
-        let parent_to_resolve = if let Some(resolved_url) = self.alias_table.resolve(parent) {
-            debug!("Resolved alias '{}' → '{}'", parent, resolved_url);
-            resolved_url
-        } else {
-            parent
-        };
+        let parent_to_resolve = parent;
 
         // 1. If canonical provided explicitly (or resolved from alias), resolve immediately
         if parent_to_resolve.starts_with("http://") || parent_to_resolve.starts_with("https://") {
@@ -1402,12 +1499,13 @@ impl ProfileExporter {
         );
 
         // Use structured cardinality access instead of string parsing
-        let min = cardinality_node
-            .min()
-            .ok_or_else(|| ExportError::InvalidCardinality("missing min".to_string()))?;
-        let max = cardinality_node
-            .max()
-            .ok_or_else(|| ExportError::InvalidCardinality("missing max".to_string()))?;
+        let min = cardinality_node.min();
+        let max = cardinality_node.max();
+        if min.is_none() && max.is_none() {
+            return Err(ExportError::InvalidCardinality(
+                cardinality_node.as_string(),
+            ));
+        }
 
         // Resolve path to element
         let full_path = self.resolve_full_path(structure_def, &path_str).await?;
@@ -1422,9 +1520,13 @@ impl ProfileExporter {
             }
         })?;
 
-        debug!("Applying cardinality {}..{} to {}", min, max, full_path);
-        element.min = Some(min);
-        element.max = Some(max);
+        debug!("Applying cardinality {} to {}", cardinality_node, full_path);
+        if let Some(min) = min {
+            element.min = Some(min);
+        }
+        if let Some(max) = max {
+            element.max = Some(max);
+        }
 
         // Also apply flags if present
         for flag in rule.flags_as_strings() {
@@ -1823,10 +1925,12 @@ impl ProfileExporter {
         }
 
         // Get items with both extension type and slice name
-        let items_with_types = contains_rule.items_with_types();
+        let items_with_types = contains_rule.slice_items();
 
         // Create slice elements for each item
-        for (ext_type, slice_name) in items_with_types {
+        for item in items_with_types {
+            let slice_name = item.name;
+            let ext_type = item.extension_type;
             let slice_path = format!("{}:{}", full_path, slice_name);
 
             // Check if slice already exists
@@ -1838,12 +1942,18 @@ impl ProfileExporter {
             // Create the slice element
             let mut slice_element = ElementDefinition::new(slice_path.clone());
             slice_element.slice_name = Some(slice_name.clone());
-            slice_element.short = Some(format!("Slice: {}", slice_name));
+            slice_element.min = item.min;
+            slice_element.max = item.max;
+            for flag in item.flags {
+                self.apply_flag_to_element(&mut slice_element, flag.as_str())?;
+            }
 
             // For extension slices, try to resolve the extension and set its profile
             if is_extension {
                 // Try to resolve extension URL by looking up the extension definition
-                let extension_url = self.resolve_extension_url(&ext_type).await;
+                let extension_url = self
+                    .resolve_extension_url(self.alias_table.resolve_or_original(&ext_type))
+                    .await;
 
                 // Set type with profile
                 slice_element.type_ = Some(vec![ElementDefinitionType {
@@ -2090,6 +2200,9 @@ impl ProfileExporter {
         }
 
         match field {
+            "mustSupport" if matches!(value, "true" | "false") => {
+                element.must_support = Some(value == "true")
+            }
             "short" => {
                 element.short = Some(value.trim_matches('"').to_string());
             }
@@ -2649,6 +2762,25 @@ mod tests {
 
     /// Helper accepts any canonical resource type (SUSHI 3.14): match by
     /// `name`, `id`, or `url`. Resources without a `url` field never match.
+    #[test]
+    fn typed_choice_preserves_outer_slice_only_in_id() {
+        let choices = std::collections::HashMap::from([(
+            "Observation.component.valueQuantity".into(),
+            "Quantity".into(),
+        )]);
+        let mut e = ElementDefinition::new("Observation.component:sys.valueQuantity.unit".into());
+        ProfileExporter::canonicalize_element(&mut e, &choices);
+        assert_eq!(
+            e.id.as_deref(),
+            Some("Observation.component:sys.value[x]:valueQuantity.unit")
+        );
+        assert_eq!(e.path, "Observation.component.value[x].unit");
+        assert!(e.slice_name.is_none());
+        let mut other = ElementDefinition::new("Observation.valueQuantity".into());
+        ProfileExporter::canonicalize_element(&mut other, &choices);
+        assert_eq!(other.path, "Observation.valueQuantity");
+    }
+
     #[test]
     fn canonical_resource_helper_matches_across_types() {
         use serde_json::json;

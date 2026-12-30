@@ -27,9 +27,7 @@
 use super::ExportError;
 use super::fhir_types::*;
 use crate::canonical::DefinitionSession;
-use crate::cst::ast::{
-    CardRule, CardinalityNode, FixedValueRule, FlagRule, Logical, Resource, Rule, ValueSetRule,
-};
+use crate::cst::ast::{CardRule, FixedValueRule, FlagRule, Logical, Resource, Rule, ValueSetRule};
 use crate::semantic::path_resolver::PathResolver;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -395,10 +393,13 @@ impl LogicalExporter {
             path_str, cardinality_node
         );
 
-        let min = CardinalityNode::min(&cardinality_node)
-            .ok_or_else(|| ExportError::InvalidCardinality("missing min".to_string()))?;
-        let max = CardinalityNode::max(&cardinality_node)
-            .ok_or_else(|| ExportError::InvalidCardinality("missing max".to_string()))?;
+        let min = cardinality_node.min();
+        let max = cardinality_node.max();
+        if min.is_none() && max.is_none() {
+            return Err(ExportError::InvalidCardinality(
+                cardinality_node.as_string(),
+            ));
+        }
 
         let full_path = self.resolve_full_path(structure_def, &path_str).await?;
         let type_name = structure_def.name.clone();
@@ -411,9 +412,12 @@ impl LogicalExporter {
             }
         })?;
 
-        debug!("Applying cardinality {}..{} to {}", min, max, full_path);
-        element.min = Some(min);
-        element.max = Some(max);
+        if let Some(min) = min {
+            element.min = Some(min);
+        }
+        if let Some(max) = max {
+            element.max = Some(max);
+        }
 
         for flag in rule.flags_as_strings() {
             self.apply_flag_to_element(element, &flag)?;

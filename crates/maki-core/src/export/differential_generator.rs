@@ -321,7 +321,7 @@ impl DifferentialGenerator {
             }
 
             // Check for duplicate paths
-            if !seen_paths.insert(&element.path) {
+            if !seen_paths.insert(element.id.as_deref().unwrap_or(&element.path)) {
                 return Err(DifferentialError::RuleConflict {
                     rule1: "unknown".to_string(),
                     rule2: "unknown".to_string(),
@@ -629,39 +629,21 @@ impl RuleProcessor {
             }
         })?;
 
-        let cardinality =
-            rule.cardinality_string()
-                .ok_or_else(|| DifferentialError::InvalidCardinality {
-                    cardinality: "missing".to_string(),
-                    path: path_str.clone(),
-                })?;
-
-        trace!("Processing CardRule: {} {}", path_str, cardinality);
-
-        // Parse cardinality (e.g., "1..1", "0..*")
-        let parts: Vec<&str> = cardinality.split("..").collect();
-        if parts.len() != 2 {
-            return Err(DifferentialError::InvalidCardinality {
-                cardinality,
-                path: path_str,
-            });
-        }
-
-        let min = parts[0]
-            .parse::<u32>()
-            .map_err(|_| DifferentialError::InvalidCardinality {
-                cardinality: cardinality.clone(),
+        let card = rule
+            .cardinality()
+            .ok_or_else(|| DifferentialError::InvalidCardinality {
+                cardinality: "missing".into(),
                 path: path_str.clone(),
             })?;
-        let max = parts[1].to_string();
-
-        // Validate cardinality constraints
-        if max != "*"
-            && let Ok(max_val) = max.parse::<u32>()
-            && min > max_val
+        let min = card.min();
+        let max = card.max();
+        if (min.is_none() && max.is_none())
+            || min
+                .zip(max.as_deref().and_then(|v| v.parse::<u32>().ok()))
+                .is_some_and(|(lo, hi)| lo > hi)
         {
             return Err(DifferentialError::InvalidCardinality {
-                cardinality,
+                cardinality: card.as_string(),
                 path: path_str,
             });
         }
@@ -672,38 +654,28 @@ impl RuleProcessor {
         // Find or create element in differential with proper merging
         let element = self.find_or_create_element(&mut context.current_differential, &full_path);
 
-        // Apply cardinality with conflict detection
-        if let Some(existing_min) = element.min
-            && existing_min != min
-        {
-            warn!(
-                "Cardinality conflict on {}: existing min={}, new min={}",
-                full_path, existing_min, min
-            );
+        // A missing bound inherits from the parent or an earlier rule.
+        if let Some(min) = min {
+            if element.min.is_some_and(|previous| previous != min) {
+                warn!("Minimum cardinality changed on {full_path}");
+            }
+            element.min = Some(min);
         }
-        if let Some(ref existing_max) = element.max
-            && existing_max != &max
-        {
-            warn!(
-                "Cardinality conflict on {}: existing max={}, new max={}",
-                full_path, existing_max, max
-            );
+        if let Some(max) = max {
+            if element
+                .max
+                .as_ref()
+                .is_some_and(|previous| previous != &max)
+            {
+                warn!("Maximum cardinality changed on {full_path}");
+            }
+            element.max = Some(max);
         }
-
-        element.min = Some(min);
-        element.max = Some(max);
 
         // Apply any flags with proper merging
         for flag in rule.flags_as_strings() {
             self.apply_flag_to_element(element, &flag)?;
         }
-
-        debug!(
-            "Applied cardinality {}..{} to {}",
-            min,
-            element.max.as_ref().unwrap(),
-            full_path
-        );
 
         Ok(())
     }
@@ -741,7 +713,9 @@ impl RuleProcessor {
         trace!("Processing FlagRule: {} {:?}", path_str, flags);
 
         // Check if this is an extension slice reference (e.g., extension[us-core-birthsex])
-        let re = regex::Regex::new(r"^extension\[([^\]]+)\](.*)$").unwrap();
+        static RE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^extension\[([^\]]+)\](.*)$").unwrap());
+        let re = &*RE;
         let (element, display_path) = if let Some(caps) = re.captures(&path_str) {
             let fsh_reference = caps.get(1).map_or("", |m| m.as_str());
             let rest = caps.get(2).map_or("", |m| m.as_str());
@@ -1001,7 +975,10 @@ impl RuleProcessor {
         path: &str,
     ) -> &'a mut ElementDefinition {
         // Look for existing element by path
-        if let Some(index) = differential.iter().position(|e| e.path == path) {
+        if let Some(index) = differential
+            .iter()
+            .position(|e| e.id.as_deref().unwrap_or(&e.path) == path)
+        {
             trace!("Found existing element in differential: {}", path);
             return &mut differential[index];
         }
@@ -1500,7 +1477,7 @@ impl RuleProcessor {
         })?;
 
         // Get items with both extension type and slice name
-        let items_with_types = rule.items_with_types();
+        let items_with_types = rule.slice_items();
         if items_with_types.is_empty() {
             return Err(DifferentialError::RuleProcessing {
                 rule: "ContainsRule".to_string(),
@@ -1524,7 +1501,9 @@ impl RuleProcessor {
             || path_str.ends_with(".modifierExtension");
 
         // Create slice elements for each item
-        for (ext_type, slice_name) in items_with_types {
+        for item in items_with_types {
+            let slice_name = item.name;
+            let ext_type = item.extension_type;
             let slice_path = format!("{}:{}", full_path, slice_name);
 
             // For extension slices, resolve the URL BEFORE getting mutable ref to avoid borrow conflict
@@ -1545,7 +1524,11 @@ impl RuleProcessor {
 
             // Set slice metadata
             slice_element.slice_name = Some(slice_name.clone());
-            slice_element.short = Some(format!("Slice: {}", slice_name));
+            slice_element.min = item.min;
+            slice_element.max = item.max;
+            for flag in item.flags {
+                self.apply_flag_to_element(slice_element, flag.as_str())?;
+            }
 
             // For extension slices, set the profile
             if let Some(url) = extension_url {
@@ -1748,6 +1731,9 @@ impl RuleProcessor {
         value: &str,
     ) -> Result<(), DifferentialError> {
         match field {
+            "mustSupport" if matches!(value, "true" | "false") => {
+                element.must_support = Some(value == "true")
+            }
             "short" => {
                 element.short = Some(value.trim_matches('"').to_string());
             }

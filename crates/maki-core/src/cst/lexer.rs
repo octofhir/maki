@@ -517,6 +517,21 @@ pub fn lex_with_trivia(input: &str) -> CstLexResult {
                 i = end;
             }
 
+            // A sigil is part of the name, including in Parent and rule references.
+            '$' if input[start + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_') =>
+            {
+                let (_, end) = read_word(input, start + 1);
+                tokens.push(CstToken::new(
+                    FshSyntaxKind::Ident,
+                    &input[start..end],
+                    span(start, end),
+                ));
+                last_non_trivia_token = Some(FshSyntaxKind::Ident);
+                i = end;
+            }
             _ if current.is_alphabetic() || current == '_' => {
                 if let Some((kind, end, literal_error)) = lex_special_literal(input, start) {
                     if let Some(err) = literal_error {

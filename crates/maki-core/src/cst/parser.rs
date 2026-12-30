@@ -1266,8 +1266,8 @@ impl<'a> Parser<'a> {
             FshSyntaxKind::OnlyRule
         } else if self.at(FshSyntaxKind::ObeysKw) {
             FshSyntaxKind::ObeysRule
-        } else if self.at(FshSyntaxKind::Integer) {
-            FshSyntaxKind::CardRule // Cardinality always starts with INTEGER
+        } else if self.at(FshSyntaxKind::Integer) || self.at(FshSyntaxKind::Range) {
+            FshSyntaxKind::CardRule
         } else if self.peek_is_flag_rule() {
             FshSyntaxKind::FlagRule
         } else {
@@ -1375,7 +1375,10 @@ impl<'a> Parser<'a> {
                         }
 
                         // Flags
-                        while self.at(FshSyntaxKind::MsFlag) || self.at(FshSyntaxKind::SuFlag) {
+                        while self.at(FshSyntaxKind::MsFlag)
+                            || self.at(FshSyntaxKind::SuFlag)
+                            || self.at(FshSyntaxKind::ModifierFlag)
+                        {
                             self.add_current_token();
                             self.advance();
                             self.consume_trivia();
@@ -1963,21 +1966,19 @@ impl<'a> Parser<'a> {
             self.add_current_token();
             self.advance();
             self.consume_trivia();
+        }
+        // Range operator ".."
+        if self.at(FshSyntaxKind::Range) {
+            self.add_current_token();
+            self.advance();
+            self.consume_trivia();
 
-            // Range operator ".."
-            if self.at(FshSyntaxKind::Range) {
+            // max: Integer or Asterisk (*)
+            if self.at(FshSyntaxKind::Integer) || self.at(FshSyntaxKind::Asterisk) {
                 self.add_current_token();
                 self.advance();
-                self.consume_trivia();
-
-                // max: Integer or Asterisk (*)
-                if self.at(FshSyntaxKind::Integer) || self.at(FshSyntaxKind::Asterisk) {
-                    self.add_current_token();
-                    self.advance();
-                }
             }
         }
-
         self.builder.finish_node(); // CARDINALITYNODE
     }
 
@@ -2757,7 +2758,7 @@ impl<'a> Parser<'a> {
             FshSyntaxKind::OnlyRule
         } else if self.at(FshSyntaxKind::ObeysKw) {
             FshSyntaxKind::ObeysRule
-        } else if self.at(FshSyntaxKind::Integer) {
+        } else if self.at(FshSyntaxKind::Integer) || self.at(FshSyntaxKind::Range) {
             FshSyntaxKind::CardRule
         } else if self.peek_is_flag_rule() {
             FshSyntaxKind::FlagRule
@@ -2808,7 +2809,7 @@ impl<'a> Parser<'a> {
             }
             FshSyntaxKind::CardRule => {
                 // Parse cardinality as a structured CardinalityNode
-                if self.at(FshSyntaxKind::Integer) {
+                if self.at(FshSyntaxKind::Integer) || self.at(FshSyntaxKind::Range) {
                     self.parse_cardinality();
                     self.consume_trivia();
                 }

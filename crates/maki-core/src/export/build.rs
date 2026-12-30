@@ -22,20 +22,7 @@ use tracing::{debug, error, info, trace, warn};
 #[derive(Debug, Clone)]
 struct SourceTrackedResource<T> {
     resource: T,
-    source_file: PathBuf,
-    start_line: usize,
-    end_line: usize,
-}
-
-impl<T> SourceTrackedResource<T> {
-    fn new(resource: T, source_file: PathBuf, start_line: usize, end_line: usize) -> Self {
-        Self {
-            resource,
-            source_file,
-            start_line,
-            end_line,
-        }
-    }
+    location: crate::Location,
 }
 
 /// Parsed FSH resources ready for export
@@ -618,88 +605,37 @@ impl BuildOrchestrator {
         info!("📥 Populating Tank with parsed FSH resources...");
         let analyzer = DefaultSemanticAnalyzer::new();
 
-        // Add profiles to tank
-        for tracked in resources.profiles.iter() {
-            let source_text = parsed_files
-                .iter()
-                .find(|(path, _)| path == &tracked.source_file)
-                .map(|(_, root)| root.text().to_string())
-                .unwrap_or_default();
-
-            let fhir_resource = analyzer.build_profile_resource(
-                &tracked.resource,
-                &source_text,
-                &tracked.source_file,
-            );
-            let mut tank_guard = tank.write().await;
-            tank_guard.add_resource(fhir_resource);
-            drop(tank_guard);
-        }
-
-        // Add extensions to tank
-        for tracked in &resources.extensions {
-            let source_text = parsed_files
-                .iter()
-                .find(|(path, _)| path == &tracked.source_file)
-                .map(|(_, root)| root.text().to_string())
-                .unwrap_or_default();
-
-            let fhir_resource = analyzer.build_extension_resource(
-                &tracked.resource,
-                &source_text,
-                &tracked.source_file,
-            );
-            tank.write().await.add_resource(fhir_resource);
-        }
-
-        // Add valuesets to tank
-        for tracked in &resources.valuesets {
-            let source_text = parsed_files
-                .iter()
-                .find(|(path, _)| path == &tracked.source_file)
-                .map(|(_, root)| root.text().to_string())
-                .unwrap_or_default();
-
-            let fhir_resource = analyzer.build_value_set_resource(
-                &tracked.resource,
-                &source_text,
-                &tracked.source_file,
-            );
-            tank.write().await.add_resource(fhir_resource);
-        }
-
-        // Add codesystems to tank
-        for tracked in &resources.codesystems {
-            let source_text = parsed_files
-                .iter()
-                .find(|(path, _)| path == &tracked.source_file)
-                .map(|(_, root)| root.text().to_string())
-                .unwrap_or_default();
-
-            let fhir_resource = analyzer.build_code_system_resource(
-                &tracked.resource,
-                &source_text,
-                &tracked.source_file,
-            );
-            tank.write().await.add_resource(fhir_resource);
-        }
-
-        // Add instances to tank - CRITICAL for reference resolution
-        // Without this, fishing context cannot find instance definitions,
-        // and reference type lookup falls back to potentially wrong canonical types
-        for tracked in &resources.instances {
-            let source_text = parsed_files
-                .iter()
-                .find(|(path, _)| path == &tracked.source_file)
-                .map(|(_, root)| root.text().to_string())
-                .unwrap_or_default();
-
-            let fhir_resource = analyzer.build_instance_resource(
-                &tracked.resource,
-                &source_text,
-                &tracked.source_file,
-            );
-            tank.write().await.add_resource(fhir_resource);
+        {
+            let mut tank = tank.write().await;
+            for tracked in &resources.profiles {
+                tank.add_resource(
+                    analyzer.build_profile_resource_at(&tracked.resource, tracked.location.clone()),
+                );
+            }
+            for tracked in &resources.extensions {
+                tank.add_resource(
+                    analyzer
+                        .build_extension_resource_at(&tracked.resource, tracked.location.clone()),
+                );
+            }
+            for tracked in &resources.valuesets {
+                tank.add_resource(
+                    analyzer
+                        .build_value_set_resource_at(&tracked.resource, tracked.location.clone()),
+                );
+            }
+            for tracked in &resources.codesystems {
+                tank.add_resource(
+                    analyzer
+                        .build_code_system_resource_at(&tracked.resource, tracked.location.clone()),
+                );
+            }
+            for tracked in &resources.instances {
+                tank.add_resource(
+                    analyzer
+                        .build_instance_resource_at(&tracked.resource, tracked.location.clone()),
+                );
+            }
         }
 
         let tank_count = tank.read().await.all_resources().len();
@@ -1026,78 +962,88 @@ impl BuildOrchestrator {
             debug!("Extracting resources from {:?}", file_path);
 
             // Get source text for line number calculation
-            let source_text = root.text().to_string();
+            let source = root.text().to_string();
+            let newlines: Vec<_> = source
+                .match_indices('\n')
+                .map(|(offset, _)| offset)
+                .collect();
+
+            // Rowan offsets are bytes. Count characters only on the two
+            // boundary lines, reusing the index across all declarations.
+            let position = |offset: usize| {
+                let row = newlines.partition_point(|&n| n < offset);
+                let start = if row == 0 { 0 } else { newlines[row - 1] + 1 };
+                (row + 1, source[start..offset].chars().count() + 1)
+            };
+            let location = |range: TextRange| {
+                let start = usize::from(range.start());
+                let end = usize::from(range.end());
+                let (line, column) = position(start);
+                let (end_line, end_column) = position(end);
+                crate::Location {
+                    file: file_path.clone(),
+                    line,
+                    column,
+                    end_line: Some(end_line),
+                    end_column: Some(end_column),
+                    offset: start,
+                    length: end - start,
+                    span: Some((start, end)),
+                }
+            };
 
             // Extract profiles with source tracking
             for profile_node in root.children().filter_map(Profile::cast) {
                 let range = profile_node.syntax().text_range();
-                let (start_line, end_line) = self.calculate_line_numbers(&source_text, range);
-                profiles.push(SourceTrackedResource::new(
-                    profile_node,
-                    file_path.clone(),
-                    start_line,
-                    end_line,
-                ));
+                profiles.push(SourceTrackedResource {
+                    resource: profile_node,
+                    location: location(range),
+                });
             }
 
             // Extract extensions with source tracking
             for extension_node in root.children().filter_map(Extension::cast) {
                 let range = extension_node.syntax().text_range();
-                let (start_line, end_line) = self.calculate_line_numbers(&source_text, range);
-                extensions.push(SourceTrackedResource::new(
-                    extension_node,
-                    file_path.clone(),
-                    start_line,
-                    end_line,
-                ));
+                extensions.push(SourceTrackedResource {
+                    resource: extension_node,
+                    location: location(range),
+                });
             }
 
             // Extract valuesets with source tracking
             for valueset_node in root.children().filter_map(ValueSet::cast) {
                 let range = valueset_node.syntax().text_range();
-                let (start_line, end_line) = self.calculate_line_numbers(&source_text, range);
-                valuesets.push(SourceTrackedResource::new(
-                    valueset_node,
-                    file_path.clone(),
-                    start_line,
-                    end_line,
-                ));
+                valuesets.push(SourceTrackedResource {
+                    resource: valueset_node,
+                    location: location(range),
+                });
             }
 
             // Extract code systems with source tracking
             for codesystem_node in root.children().filter_map(CodeSystem::cast) {
                 let range = codesystem_node.syntax().text_range();
-                let (start_line, end_line) = self.calculate_line_numbers(&source_text, range);
-                codesystems.push(SourceTrackedResource::new(
-                    codesystem_node,
-                    file_path.clone(),
-                    start_line,
-                    end_line,
-                ));
+                codesystems.push(SourceTrackedResource {
+                    resource: codesystem_node,
+                    location: location(range),
+                });
             }
 
             // Extract instances with source tracking
             for instance_node in root.children().filter_map(Instance::cast) {
                 let range = instance_node.syntax().text_range();
-                let (start_line, end_line) = self.calculate_line_numbers(&source_text, range);
-                instances.push(SourceTrackedResource::new(
-                    instance_node,
-                    file_path.clone(),
-                    start_line,
-                    end_line,
-                ));
+                instances.push(SourceTrackedResource {
+                    resource: instance_node,
+                    location: location(range),
+                });
             }
 
             // Extract mappings with source tracking
             for mapping_node in root.children().filter_map(Mapping::cast) {
                 let range = mapping_node.syntax().text_range();
-                let (start_line, end_line) = self.calculate_line_numbers(&source_text, range);
-                mappings.push(SourceTrackedResource::new(
-                    mapping_node,
-                    file_path.clone(),
-                    start_line,
-                    end_line,
-                ));
+                mappings.push(SourceTrackedResource {
+                    resource: mapping_node,
+                    location: location(range),
+                });
             }
         }
 
@@ -1146,57 +1092,29 @@ impl BuildOrchestrator {
         use crate::semantic::{DependencyGraph, DependencyType};
 
         let mut graph = DependencyGraph::new();
-
+        let mut names = HashMap::with_capacity(profiles.len() * 2);
+        for tracked in profiles {
+            let profile = &tracked.resource;
+            if let Some(name) = profile.name() {
+                let id = profile
+                    .id()
+                    .and_then(|clause| clause.value())
+                    .unwrap_or_else(|| super::profile_exporter::camel_to_kebab(&name));
+                let url = format!("{}/StructureDefinition/{id}", self.build_config().canonical);
+                names.insert(url, name.clone());
+                names.insert(name.clone(), name);
+            }
+        }
         for profile in profiles {
-            let profile_name = profile
-                .resource
-                .name()
-                .unwrap_or_else(|| "Unknown".to_string());
-
-            // Add this profile as a node
-            graph.add_node(profile_name.clone());
-
-            // Get parent and resolve alias if needed
-            if let Some(parent_rule) = profile.resource.parent() {
-                // parent_rule.value() returns Option<String>
-                if let Some(parent_name) = parent_rule.value() {
-                    // Resolve alias to get actual parent name
-                    let resolved_parent =
-                        if let Some(canonical_url) = alias_table.resolve(&parent_name) {
-                            // If it's a canonical URL, extract profile name from it
-                            if canonical_url.starts_with("http://")
-                                || canonical_url.starts_with("https://")
-                            {
-                                // Try to extract last segment as name
-                                canonical_url
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or(&parent_name)
-                                    .to_string()
-                            } else {
-                                canonical_url.to_string()
-                            }
-                        } else {
-                            parent_name.clone()
-                        };
-
-                    // Check if parent is a local profile (exists in our profiles list)
-                    let is_local_profile = profiles
-                        .iter()
-                        .any(|p| p.resource.name().as_deref() == Some(&resolved_parent));
-
-                    if is_local_profile {
-                        // Add edge: this profile depends on parent profile
-                        graph.add_edge(
-                            &profile_name,
-                            &resolved_parent,
-                            DependencyType::Parent,
-                            0..0, // TODO: get actual source location
-                        );
-                    }
-                } // Close if let Some(parent_name) = parent_rule.value()
-            } // Close if let Some(parent_rule) = profile.resource.parent()
-        } // Close for profile in profiles
+            let name = profile.resource.name().unwrap_or_else(|| "Unknown".into());
+            graph.add_node(name.clone());
+            if let Some(parent) = profile.resource.parent().and_then(|p| p.value()) {
+                let resolved = alias_table.resolve_or_original(&parent);
+                if let Some(local) = names.get(resolved) {
+                    graph.add_edge(&name, local, DependencyType::Parent, 0..0);
+                }
+            }
+        }
 
         debug!(
             "Built dependency graph: {} nodes, {} edges",
@@ -1399,9 +1317,9 @@ impl BuildOrchestrator {
                         let error_count = error_count.clone();
                         let profile_pb = profile_pb_arc.clone();
                         let package = package.clone();
-                        let source_file = tracked.source_file.clone();
-                        let start_line = tracked.start_line;
-                        let end_line = tracked.end_line;
+                        let source_file = tracked.location.file.clone();
+                        let start_line = tracked.location.line;
+                        let end_line = tracked.location.end_line.unwrap_or(start_line);
                         let input_dir = self.options.input_dir.clone();
 
                         async move {
@@ -1582,9 +1500,9 @@ impl BuildOrchestrator {
                     let error_count = error_count.clone();
                     let extension_pb = extension_pb_arc.clone();
                     let package = package.clone();
-                    let source_file = tracked.source_file.clone();
-                    let start_line = tracked.start_line;
-                    let end_line = tracked.end_line;
+                    let source_file = tracked.location.file.clone();
+                    let start_line = tracked.location.line;
+                    let end_line = tracked.location.end_line.unwrap_or(start_line);
                     let input_dir = self.options.input_dir.clone();
 
                     async move {
@@ -1772,9 +1690,9 @@ impl BuildOrchestrator {
                     let instance_exporter = instance_exporter.clone();
                     let exported_instances_shared = exported_instances_shared.clone();
                     let error_count = error_count.clone();
-                    let source_file = tracked.source_file.clone();
-                    let start_line = tracked.start_line;
-                    let end_line = tracked.end_line;
+                    let source_file = tracked.location.file.clone();
+                    let start_line = tracked.location.line;
+                    let end_line = tracked.location.end_line.unwrap_or(start_line);
 
                     async move {
                         let instance_name =
@@ -1859,9 +1777,9 @@ impl BuildOrchestrator {
                     let instance_exporter = instance_exporter.clone();
                     let exported_instances_shared = exported_instances_shared.clone();
                     let error_count = error_count.clone();
-                    let source_file = tracked.source_file.clone();
-                    let start_line = tracked.start_line;
-                    let end_line = tracked.end_line;
+                    let source_file = tracked.location.file.clone();
+                    let start_line = tracked.location.line;
+                    let end_line = tracked.location.end_line.unwrap_or(start_line);
 
                     async move {
                         let instance_name =
@@ -2083,9 +2001,9 @@ impl BuildOrchestrator {
                     let error_count = error_count.clone();
                     let valueset_pb = valueset_pb_arc.clone();
                     let package = package.clone();
-                    let source_file = tracked.source_file.clone();
-                    let start_line = tracked.start_line;
-                    let end_line = tracked.end_line;
+                    let source_file = tracked.location.file.clone();
+                    let start_line = tracked.location.line;
+                    let end_line = tracked.location.end_line.unwrap_or(start_line);
                     let input_dir = self.options.input_dir.clone();
 
                     async move {
@@ -2214,9 +2132,9 @@ impl BuildOrchestrator {
                     let error_count = error_count.clone();
                     let codesystem_pb = codesystem_pb_arc.clone();
                     let package = package.clone();
-                    let source_file = tracked.source_file.clone();
-                    let start_line = tracked.start_line;
-                    let end_line = tracked.end_line;
+                    let source_file = tracked.location.file.clone();
+                    let start_line = tracked.location.line;
+                    let end_line = tracked.location.end_line.unwrap_or(start_line);
                     let input_dir = self.options.input_dir.clone();
 
                     async move {
@@ -2872,20 +2790,6 @@ impl BuildOrchestrator {
         Ok(())
     }
 
-    /// Calculate line numbers from byte offsets
-    ///
-    /// Converts TextRange (byte offsets) to 1-based line numbers
-    fn calculate_line_numbers(&self, source: &str, range: TextRange) -> (usize, usize) {
-        let start_offset = range.start().into();
-        let end_offset = range.end().into();
-
-        // Count newlines before start and end positions
-        let start_line = source[..start_offset].matches('\n').count() + 1;
-        let end_line = source[..end_offset].matches('\n').count() + 1;
-
-        (start_line, end_line)
-    }
-
     /// Get relative path from input directory
     fn relative_path_from_input(&self, file_path: &std::path::Path) -> String {
         file_path
@@ -2914,6 +2818,156 @@ mod tests {
             ..Default::default()
         });
         config
+    }
+
+    #[tokio::test]
+    async fn profiles_resolve_aliases_and_preserve_inherited_bounds() {
+        let temp = TempDir::new().unwrap();
+        let store = crate::canonical::CanonicalManagerConfig::test_config(temp.path());
+        let package = temp.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"hl7.fhir.r4.core","version":"4.0.1","fhirVersions":["4.0.1"]}"#,
+        )
+        .unwrap();
+        let base = serde_json::json!({
+            "resourceType":"StructureDefinition", "id":"Patient", "name":"Patient",
+            "url":"http://hl7.org/fhir/StructureDefinition/Patient", "status":"active",
+            "kind":"resource", "abstract":false, "type":"Patient",
+            "snapshot":{"element":[
+                {"id":"Patient","path":"Patient"},
+                {"id":"Patient.identifier","path":"Patient.identifier","min":0,"max":"*"},
+                {"id":"Patient.name","path":"Patient.name","min":0,"max":"*"}
+            ]}
+        });
+        std::fs::write(
+            package.join("StructureDefinition-Patient.json"),
+            base.to_string(),
+        )
+        .unwrap();
+        let extension_base = serde_json::json!({
+            "resourceType":"StructureDefinition", "id":"Extension", "name":"Extension",
+            "url":"http://hl7.org/fhir/StructureDefinition/Extension", "status":"active",
+            "kind":"complex-type", "abstract":false, "type":"Extension",
+            "snapshot":{"element":[
+                {"id":"Extension","path":"Extension","min":0,"max":"1"},
+                {"id":"Extension.url","path":"Extension.url","min":1,"max":"1"},
+                {"id":"Extension.extension","path":"Extension.extension","min":0,"max":"*"},
+                {"id":"Extension.value[x]","path":"Extension.value[x]","min":0,"max":"1"}
+            ]}
+        });
+        std::fs::write(
+            package.join("StructureDefinition-Extension.json"),
+            extension_base.to_string(),
+        )
+        .unwrap();
+        let manager = octofhir_canonical_manager::CanonicalManager::new(store.clone())
+            .await
+            .unwrap();
+        manager.load_from_directory(&package, None).await.unwrap();
+        drop(manager);
+        let input_dir = temp.path().join("input/fsh");
+        let output_dir = temp.path().join("out");
+        std::fs::create_dir_all(&input_dir).unwrap();
+        std::fs::write(
+            input_dir.join("aliases.fsh"),
+            "Alias: $my-base = http://hl7.org/fhir/StructureDefinition/Patient\nAlias: $local = http://example.org/fhir/test/StructureDefinition/first\n",
+        )
+        .unwrap();
+        std::fs::write(
+            input_dir.join("profiles.fsh"),
+            r#"Profile: First
+Parent: $my-base
+Title: "Проверка"
+* identifier 1.. MS
+* name ..1 MS
+* identifier contains
+    standard 0..1 MS and
+    backup 0..*
+* identifier[standard] ^short = "Primary"
+
+Profile: Second
+Parent: $my-base
+* name 1..*
+* identifier 0..1
+* identifier 1.. MS
+
+Profile: Child
+Parent: $local
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            input_dir.join("nested.fsh"),
+            "Extension: Nested\nId: nested\n* extension contains label 1..6 MS and other 0..*\n",
+        )
+        .unwrap();
+        let options = BuildOptions {
+            input_dir,
+            output_dir: output_dir.clone(),
+            use_cache: false,
+            show_progress: false,
+            generate_snapshots: true,
+            ..Default::default()
+        };
+        let result = BuildOrchestrator::new(create_test_config(), options)
+            .build_offline(store)
+            .await
+            .unwrap();
+        assert_eq!(result.stats.profiles, 3);
+        assert!(!result.stats.has_errors());
+        let load = |name: &str| -> JsonValue {
+            serde_json::from_slice(
+                &std::fs::read(
+                    output_dir.join(format!("resources/StructureDefinition-{name}.json")),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(result.stats.extensions, 1);
+        let nested = load("nested");
+        for section in ["snapshot", "differential"] {
+            let elements = nested[section]["element"].as_array().unwrap();
+            let label = elements
+                .iter()
+                .find(|e| e["id"] == "Extension.extension:label")
+                .unwrap();
+            assert_eq!(label["path"], "Extension.extension");
+            assert_eq!(label["sliceName"], "label");
+            assert_eq!(label["max"], "6");
+            assert_eq!(label["mustSupport"], true);
+        }
+        assert_eq!(
+            load("Child")["baseDefinition"],
+            "http://example.org/fhir/test/StructureDefinition/first"
+        );
+        let first = load("First");
+        let second = load("Second");
+        let elements = &first["differential"]["element"];
+        assert_eq!(elements[0]["min"], 1);
+        assert_eq!(elements[0]["mustSupport"], true);
+        assert!(elements[0].get("max").is_none());
+        assert_eq!(elements[1]["max"], "1");
+        assert!(elements[1].get("min").is_none());
+        assert_eq!(elements[1]["mustSupport"], true);
+        assert_eq!(elements[2]["id"], "Patient.identifier:standard");
+        assert_eq!(elements[2]["path"], "Patient.identifier");
+        assert_eq!(elements[2]["mustSupport"], true);
+        assert_eq!(elements[2]["short"], "Primary");
+        assert_eq!(elements[2]["max"], "1");
+        assert_eq!(elements[3]["sliceName"], "backup");
+        assert!(elements[3].get("mustSupport").is_none());
+        assert_eq!(first["snapshot"]["element"][1]["max"], "*");
+        assert_eq!(first["snapshot"]["element"][2]["min"], 0);
+        assert_eq!(second["differential"]["element"][1]["max"], "1");
+        assert_eq!(second["differential"]["element"][1]["min"], 1);
+        assert!(
+            second["snapshot"]["element"][2]
+                .get("mustSupport")
+                .is_none()
+        );
     }
 
     #[tokio::test]

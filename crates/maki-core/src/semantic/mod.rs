@@ -529,6 +529,15 @@ impl DefaultSemanticAnalyzer {
         source: &str,
         file_path: &Path,
     ) -> FhirResource {
+        let location = node_to_location(file_path, profile.syntax(), source);
+        self.build_profile_resource_at(profile, location)
+    }
+
+    pub(crate) fn build_profile_resource_at(
+        &self,
+        profile: &Profile,
+        location: Location,
+    ) -> FhirResource {
         let name = profile.name().unwrap_or_else(|| "Unknown".to_string());
         let id = profile
             .id()
@@ -537,8 +546,6 @@ impl DefaultSemanticAnalyzer {
         let title = profile.title().and_then(|c| c.value());
         let description = profile.description().and_then(|c| c.value());
         let parent = profile.parent().and_then(|c| c.value());
-
-        let location = node_to_location(file_path, profile.syntax(), source);
 
         FhirResource {
             resource_type: ResourceType::Profile,
@@ -559,6 +566,15 @@ impl DefaultSemanticAnalyzer {
         source: &str,
         file_path: &Path,
     ) -> FhirResource {
+        let location = node_to_location(file_path, extension.syntax(), source);
+        self.build_extension_resource_at(extension, location)
+    }
+
+    pub(crate) fn build_extension_resource_at(
+        &self,
+        extension: &Extension,
+        location: Location,
+    ) -> FhirResource {
         let name = extension.name().unwrap_or_else(|| "Unknown".to_string());
         let id = extension
             .id()
@@ -567,8 +583,6 @@ impl DefaultSemanticAnalyzer {
         let title = extension.title().and_then(|c| c.value());
         let description = extension.description().and_then(|c| c.value());
         let parent = extension.parent().and_then(|c| c.value());
-
-        let location = node_to_location(file_path, extension.syntax(), source);
 
         FhirResource {
             resource_type: ResourceType::Extension,
@@ -589,6 +603,15 @@ impl DefaultSemanticAnalyzer {
         source: &str,
         file_path: &Path,
     ) -> FhirResource {
+        let location = node_to_location(file_path, value_set.syntax(), source);
+        self.build_value_set_resource_at(value_set, location)
+    }
+
+    pub(crate) fn build_value_set_resource_at(
+        &self,
+        value_set: &ValueSet,
+        location: Location,
+    ) -> FhirResource {
         let name = value_set.name().unwrap_or_else(|| "Unknown".to_string());
         let id = value_set
             .id()
@@ -596,8 +619,6 @@ impl DefaultSemanticAnalyzer {
             .unwrap_or_else(|| name.clone());
         let title = value_set.title().and_then(|c| c.value());
         let description = value_set.description().and_then(|c| c.value());
-
-        let location = node_to_location(file_path, value_set.syntax(), source);
 
         FhirResource {
             resource_type: ResourceType::ValueSet,
@@ -618,6 +639,15 @@ impl DefaultSemanticAnalyzer {
         source: &str,
         file_path: &Path,
     ) -> FhirResource {
+        let location = node_to_location(file_path, code_system.syntax(), source);
+        self.build_code_system_resource_at(code_system, location)
+    }
+
+    pub(crate) fn build_code_system_resource_at(
+        &self,
+        code_system: &CodeSystem,
+        location: Location,
+    ) -> FhirResource {
         let name = code_system.name().unwrap_or_else(|| "Unknown".to_string());
         let id = code_system
             .id()
@@ -625,8 +655,6 @@ impl DefaultSemanticAnalyzer {
             .unwrap_or_else(|| name.clone());
         let title = code_system.title().and_then(|c| c.value());
         let description = code_system.description().and_then(|c| c.value());
-
-        let location = node_to_location(file_path, code_system.syntax(), source);
 
         FhirResource {
             resource_type: ResourceType::CodeSystem,
@@ -651,6 +679,15 @@ impl DefaultSemanticAnalyzer {
         source: &str,
         file_path: &Path,
     ) -> FhirResource {
+        let location = node_to_location(file_path, instance.syntax(), source);
+        self.build_instance_resource_at(instance, location)
+    }
+
+    pub(crate) fn build_instance_resource_at(
+        &self,
+        instance: &Instance,
+        location: Location,
+    ) -> FhirResource {
         let name = instance.name().unwrap_or_else(|| "Unknown".to_string());
         let id = instance
             .id()
@@ -661,8 +698,6 @@ impl DefaultSemanticAnalyzer {
         // The parent field stores the InstanceOf value (e.g., "USCorePractitioner", "Patient")
         // This is used to resolve the actual FHIR resourceType via the fishing context
         let instance_of = instance.instance_of().and_then(|c| c.value());
-
-        let location = node_to_location(file_path, instance.syntax(), source);
 
         FhirResource {
             resource_type: ResourceType::Instance,

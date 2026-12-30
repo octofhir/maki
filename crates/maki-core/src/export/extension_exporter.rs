@@ -152,6 +152,10 @@ impl ExtensionExporter {
         self.generate_context_definitions(&mut structure_def, extension)
             .await?;
 
+        // Materialize slices before applying constraints on their children.
+        self.process_extension_constraints(&mut structure_def, extension)
+            .await?;
+
         // 5. Apply all rules to snapshot with enhanced processing
         for rule in extension.rules() {
             if let Err(e) = self.apply_rule(&mut structure_def, &rule).await {
@@ -160,10 +164,6 @@ impl ExtensionExporter {
             }
         }
 
-        // 6. Process extension value constraints and nested extensions
-        self.process_extension_constraints(&mut structure_def, extension)
-            .await?;
-
         // 7. Ensure proper extension structure (url, value[x] or extension)
         self.ensure_extension_structure(&mut structure_def)?;
 
@@ -171,6 +171,28 @@ impl ExtensionExporter {
         if let Some(base_snap) = base_snapshot {
             structure_def.differential =
                 Some(self.generate_differential(&base_snap, &structure_def));
+        }
+
+        // The comparison uses slice-qualified keys. Serialize them as IDs,
+        // keeping the unsliced FHIR paths on both representations.
+        let snapshot = structure_def
+            .snapshot
+            .iter_mut()
+            .flat_map(|s| &mut s.element);
+        let differential = structure_def
+            .differential
+            .iter_mut()
+            .flat_map(|d| &mut d.element);
+        for element in snapshot.chain(differential) {
+            if element.path.contains(':') {
+                element.id = Some(element.path.clone());
+                element.path = element
+                    .path
+                    .split('.')
+                    .map(|part| part.split(':').next().unwrap_or(part))
+                    .collect::<Vec<_>>()
+                    .join(".");
+            }
         }
 
         // 9. Validate exported structure
@@ -743,8 +765,12 @@ impl ExtensionExporter {
                     debug!("Final items to process: {:?}", items);
 
                     if !items.is_empty() {
-                        self.process_nested_extensions_with_items(structure_def, &items)
-                            .await?;
+                        self.process_nested_extensions_with_items(
+                            structure_def,
+                            &items,
+                            &contains_rule,
+                        )
+                        .await?;
                     } else {
                         warn!("No nested extension names found in contains rule");
                     }
@@ -1206,20 +1232,26 @@ impl ExtensionExporter {
         &self,
         structure_def: &mut StructureDefinition,
         items: &[String],
+        rule: &ContainsRule,
     ) -> Result<(), ExportError> {
+        let slices = rule.slice_items();
         if let Some(snapshot) = &mut structure_def.snapshot {
             let base_path = "Extension.extension".to_string();
 
             for name in items {
                 if !name.is_empty() {
-                    // Create ElementDefinition for the nested extension
                     let extension_path = format!("{}:{}", base_path, name);
-
                     let mut nested_element = ElementDefinition::new(extension_path.clone());
-
-                    // Set default cardinality (will be overridden by specific rules)
+                    nested_element.slice_name = Some(name.clone());
                     nested_element.min = Some(0);
                     nested_element.max = Some("1".to_string());
+                    if let Some(slice) = slices.iter().find(|s| &s.name == name) {
+                        nested_element.min = slice.min.or(nested_element.min);
+                        nested_element.max = slice.max.clone().or(nested_element.max);
+                        for flag in &slice.flags {
+                            self.apply_flag_to_element(&mut nested_element, flag.as_str())?;
+                        }
+                    }
 
                     // Set type to Extension
                     nested_element.type_ = Some(vec![ElementDefinitionType::new("Extension")]);
@@ -1427,12 +1459,13 @@ impl ExtensionExporter {
         );
 
         // Use structured cardinality access
-        let min = cardinality_node
-            .min()
-            .ok_or_else(|| ExportError::InvalidCardinality("missing min".to_string()))?;
-        let max = cardinality_node
-            .max()
-            .ok_or_else(|| ExportError::InvalidCardinality("missing max".to_string()))?;
+        let min = cardinality_node.min();
+        let max = cardinality_node.max();
+        if min.is_none() && max.is_none() {
+            return Err(ExportError::InvalidCardinality(
+                cardinality_node.as_string(),
+            ));
+        }
 
         // Resolve path to element
         let full_path = self.resolve_full_path(structure_def, &path_str).await?;
@@ -1447,9 +1480,12 @@ impl ExtensionExporter {
             }
         })?;
 
-        debug!("Applying cardinality {}..{} to {}", min, max, full_path);
-        element.min = Some(min);
-        element.max = Some(max);
+        if let Some(min) = min {
+            element.min = Some(min);
+        }
+        if let Some(max) = max {
+            element.max = Some(max);
+        }
 
         // Also apply flags if present
         for flag in rule.flags_as_strings() {
@@ -1628,6 +1664,17 @@ impl ExtensionExporter {
             return Ok(path.to_string());
         }
 
+        if path == "." || path.is_empty() {
+            return Ok(structure_def.type_field.clone());
+        }
+        if let Some(rest) = path.strip_prefix("extension[")
+            && let Some((slice, child)) = rest.split_once(']')
+        {
+            return Ok(format!(
+                "{}.extension:{slice}{child}",
+                structure_def.type_field
+            ));
+        }
         // For Extension, prepend "Extension."
         Ok(format!("{}.{}", structure_def.type_field, path))
     }
