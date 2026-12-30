@@ -7,9 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7] - 2026-12-30
+
+### Changed
+- Speed up large FSH exports by reusing parsed definitions, indexing local resources
+  by name and calculating source locations once per file.
+- Ship the CLI with independently versioned `maki-core` 0.0.8.
+
+### Fixed
+- Resolve aliases and external parents and preserve inherited cardinalities.
+- Keep slice names in element IDs and normalize paths for typed choices.
+- Handle indented paths following Unicode text and CRLF line endings.
+
 ### Added
-- Publish `maki-core` independently at 0.0.7 with `BuildOrchestrator::build_offline`
-  for projects using an existing canonical store. The CLI version is unchanged.
+- Include the offline build API introduced in `maki-core` 0.0.7 for projects
+  with an existing canonical store.
+- Add an opt-in throughput test for exporting 1,000 Observation profiles.
 
 ## [0.0.6] - 2026-11-04
 

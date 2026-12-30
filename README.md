@@ -81,8 +81,8 @@ The crates are distributed from Git. Pin a release tag for reproducible builds:
 
 ```toml
 [dependencies]
-maki-formatter = { git = "https://github.com/octofhir/maki", tag = "v0.0.6" }
-maki-core = { git = "https://github.com/octofhir/maki", tag = "v0.0.6", default-features = false }
+maki-formatter = { git = "https://github.com/octofhir/maki", tag = "v0.0.7" }
+maki-core = { git = "https://github.com/octofhir/maki", tag = "v0.0.7", default-features = false }
 ```
 
 `maki-formatter` and the minimal `maki-core` provide formatting, parsing, CST,

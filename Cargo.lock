@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "maki-bench"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "criterion",
  "maki-core",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "maki-cli"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1928,7 +1928,7 @@ dependencies = [
 
 [[package]]
 name = "maki-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "criterion",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "maki-decompiler"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "maki-devtools"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -2006,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "maki-formatter"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "insta",
  "maki-core",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "maki-integration-tests"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "maki-lsp"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "tokio-test",
  "tower-lsp-server",
@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "maki-rules"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "glob",
@@ -2058,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "maki-test"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "maki-core",
