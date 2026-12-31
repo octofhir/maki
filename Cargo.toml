@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/maki-site",
   "crates/maki-core",
   "crates/maki-cli",
   "crates/maki-rules",
