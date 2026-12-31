@@ -97,6 +97,92 @@ fn canonical_resource_url_if_matches(
     }
 }
 
+/// SUSHI computes the default URL from the header before normalizing a
+/// valid FHIR name into an id. The canonical can therefore contain "_".
+pub(super) fn sushi_id(header: &str) -> String {
+    if header.len() <= 255
+        && header
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
+        && header
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        header[..header.len().min(64)].replace('_', "-")
+    } else {
+        header.to_owned()
+    }
+}
+
+/// Publication and provenance metadata belong to the parent. Remove them
+/// before applying the child header and its own caret rules.
+pub(super) fn clear_parent_metadata(sd: &mut StructureDefinition) {
+    for key in [
+        "meta",
+        "implicitRules",
+        "language",
+        "text",
+        "contained",
+        "identifier",
+        "contact",
+        "useContext",
+        "jurisdiction",
+        "purpose",
+        "copyright",
+        "keyword",
+    ] {
+        sd.extras.remove(key);
+    }
+    sd.title = None;
+    sd.description = None;
+    sd.experimental = None;
+    sd.date = None;
+    sd.publisher = None;
+}
+
+/// Suppress the parent resource's own standards status and other
+/// non-inheritable HL7 extensions while leaving other extensions intact.
+pub(super) fn filter_parent_extensions(sd: &mut StructureDefinition) {
+    if let Some(extensions) = &mut sd.extension {
+        extensions.retain(|ext| {
+            ext.get("url")
+                .and_then(JsonValue::as_str)
+                .is_none_or(|url| !UNINHERITED_EXTENSIONS.contains(&url))
+        });
+        if extensions.is_empty() {
+            sd.extension = None;
+        }
+    }
+}
+
+/// Apply scalar metadata from root caret assignments in either exporter.
+/// This must run before Extension.url is fixed to the extension canonical.
+pub(super) fn apply_scalar_caret(
+    sd: &mut StructureDefinition,
+    field: &str,
+    raw: &str,
+    sushi_metadata: bool,
+) -> bool {
+    let value = raw.trim_matches('"');
+    match field {
+        "url" if sushi_metadata => sd.url = value.to_owned(),
+        "title" if sushi_metadata => sd.title = Some(value.to_owned()),
+        "date" if sushi_metadata => sd.date = Some(value.to_owned()),
+        "status" => sd.status = raw.trim_start_matches('#').trim_matches('"').to_owned(),
+        "experimental" => sd.experimental = Some(raw == "true"),
+        "version" => sd.version = Some(value.to_owned()),
+        "publisher" => sd.publisher = Some(value.to_owned()),
+        "description" => sd.description = Some(value.to_owned()),
+        "purpose" | "copyright" if sushi_metadata => {
+            sd.extras
+                .insert(field.to_owned(), JsonValue::String(value.to_owned()));
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Convert CamelCase to kebab-case (e.g., "USCorePatient" -> "us-core-patient")
 pub(super) fn camel_to_kebab(s: &str) -> String {
     let mut result = String::new();
@@ -220,6 +306,52 @@ fn parse_fsh_code_value(value: &str) -> Option<FshCodeValue> {
     }
 }
 
+/// A numeric FSH literal is interpreted using the destination primitive.
+/// Check the original spelling before any lossy conversion to a JSON number.
+pub(super) fn numeric_pattern(
+    path: &str,
+    ty: &str,
+    raw: &str,
+) -> Result<Option<(&'static str, JsonValue)>, ExportError> {
+    let digits = raw.strip_prefix(['-', '+']).unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Ok(None);
+    }
+    let invalid = || ExportError::InvalidValue(format!("{path}: {raw} is not a valid FHIR {ty}"));
+    let pair = match ty {
+        "date" | "dateTime"
+            if raw.len() == 4 && raw.bytes().all(|b| b.is_ascii_digit()) && raw != "0000" =>
+        {
+            let key = if ty == "date" {
+                "patternDate"
+            } else {
+                "patternDateTime"
+            };
+            (key, JsonValue::String(raw.to_owned()))
+        }
+        "decimal" => {
+            let number = raw.parse::<serde_json::Number>().map_err(|_| invalid())?;
+            ("patternDecimal", JsonValue::Number(number))
+        }
+        "integer64" => {
+            let n = raw.parse::<i64>().map_err(|_| invalid())?;
+            ("patternInteger64", JsonValue::String(n.to_string()))
+        }
+        "integer" | "unsignedInt" | "positiveInt" => {
+            let n = raw.parse::<i32>().map_err(|_| invalid())?;
+            let key = match ty {
+                "integer" => "patternInteger",
+                "unsignedInt" if n >= 0 => "patternUnsignedInt",
+                "positiveInt" if n > 0 => "patternPositiveInt",
+                _ => return Err(invalid()),
+            };
+            (key, JsonValue::from(n))
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(Some(pair))
+}
+
 /// Determine the element type from an ElementDefinition
 /// Falls back to inferring from path for common fields when type is not in differential
 fn get_element_type(element: &ElementDefinition, full_path: &str) -> Option<String> {
@@ -332,6 +464,7 @@ pub enum ExportError {
 ///
 /// Transforms FSH Profile AST nodes into FHIR StructureDefinition resources.
 pub struct ProfileExporter {
+    sushi_metadata: bool,
     // Per build, only for external parents. Never cache failures or local overrides.
     parents: dashmap::DashMap<String, Arc<tokio::sync::OnceCell<StructureDefinition>>>,
     /// Session for resolving FHIR definitions
@@ -427,6 +560,7 @@ impl ProfileExporter {
         }
 
         Ok(Self {
+            sushi_metadata: false,
             session,
             path_resolver,
             differential_generator,
@@ -439,6 +573,14 @@ impl ProfileExporter {
             status,
             publisher,
         })
+    }
+
+    /// Use the SUSHI header id fallback, explicit root `^url` and parent
+    /// metadata filtering. The default keeps the CLI's kebab-case ids.
+    #[must_use]
+    pub fn with_sushi_metadata(mut self) -> Self {
+        self.sushi_metadata = true;
+        self
     }
 
     /// Rule processing uses slice-qualified paths as keys. FHIR keeps those
@@ -592,8 +734,29 @@ impl ProfileExporter {
         // 5. Apply all rules to snapshot (modifying in-place)
         let all_rules: Vec<_> = profile.rules().collect();
         debug!("Profile has {} rules", all_rules.len());
+        let mut typed_patterns = std::collections::HashMap::new();
         for (i, rule) in all_rules.iter().enumerate() {
             debug!("  Rule {}: {:?}", i, std::mem::discriminant(rule));
+            if let Rule::FixedValue(fixed) = rule
+                && let Some((path, value)) = fixed.path().zip(fixed.value())
+                && !path.as_string().starts_with('^')
+                && value.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+'))
+            {
+                let path = self
+                    .resolve_full_path(&structure_def, &path.as_string())
+                    .await?;
+                let raw = value.trim_end_matches("(exactly)").trim_end();
+                if let Some(ty) = Self::assignment_type(&structure_def, &path)
+                    && let Some((key, value)) = numeric_pattern(&path, ty, raw)?
+                {
+                    let pattern = std::collections::HashMap::from([(key.to_owned(), value)]);
+                    if let Some(element) = structure_def.find_element_mut(&path) {
+                        element.pattern = Some(pattern.clone());
+                    }
+                    typed_patterns.insert(path, pattern);
+                    continue;
+                }
+            }
             if let Err(e) = self.apply_rule(&mut structure_def, rule).await {
                 warn!("Failed to apply rule: {}", e);
                 // Continue with other rules instead of failing completely
@@ -625,6 +788,18 @@ impl ProfileExporter {
             }
         }
 
+        // The rule-based generator infers a type from the literal alone.
+        // Keep its other constraints, but use the same validated pattern as the snapshot.
+        if !typed_patterns.is_empty()
+            && let Some(diff) = &mut structure_def.differential
+        {
+            for element in &mut diff.element {
+                if let Some(pattern) = typed_patterns.remove(&element.path) {
+                    element.pattern = Some(pattern);
+                }
+            }
+        }
+
         // 7. Clear snapshot if not requested (to match SUSHI default behavior)
         if !self.generate_snapshots {
             structure_def.snapshot = None;
@@ -637,6 +812,23 @@ impl ProfileExporter {
 
         debug!("Successfully exported profile: {}", profile_name);
         Ok(structure_def)
+    }
+
+    /// Resolve both a direct path and a typed choice such as effectiveDateTime.
+    fn assignment_type<'a>(sd: &'a StructureDefinition, path: &str) -> Option<&'a str> {
+        if let Some(types) = sd.find_element(path).and_then(|e| e.type_.as_deref())
+            && let [ty] = types
+        {
+            return Some(&ty.code);
+        }
+        sd.snapshot.as_ref()?.element.iter().find_map(|el| {
+            let suffix = path.strip_prefix(el.path.strip_suffix("[x]")?)?;
+            el.type_
+                .as_ref()?
+                .iter()
+                .find(|ty| ty.code.eq_ignore_ascii_case(suffix))
+                .map(|ty| ty.code.as_str())
+        })
     }
 
     /// Validate exported StructureDefinition
@@ -1333,45 +1525,20 @@ impl ProfileExporter {
             .name()
             .ok_or_else(|| ExportError::MissingRequiredField("name".to_string()))?;
 
-        // STEP 1: Clear inherited metadata fields (SUSHI behavior)
-        // Note: Our StructureDefinition struct has limited fields.
-        // We clear what we have. Full FHIR StructureDefinition would have:
-        // meta, implicit_rules, language, text, contained, etc.
+        if self.sushi_metadata {
+            clear_parent_metadata(structure_def);
+            structure_def.version = self.version.clone();
+        } else {
+            structure_def.experimental = None;
+            structure_def.date = None;
+            structure_def.publisher = None;
+            structure_def.version = None;
+        }
 
-        // STEP 2: Clear inherited fields that exist in our struct
-        structure_def.experimental = None;
-        structure_def.date = None;
-        structure_def.publisher = None;
-        structure_def.version = None; // only set when explicitly provided via caret
-
-        // Drop inherited mappings; only include FSH-defined mappings (parity with SUSHI)
+        // Drop inherited mappings; only include FSH-defined mappings.
         structure_def.mapping = None;
 
-        // Note: Fields like contact, use_context, jurisdiction, purpose, copyright, keyword
-        // don't exist in our simplified struct yet. They would be cleared in a full implementation.
-
-        // STEP 3: Filter out uninherited extensions
-        // These HL7-specific extensions should not be inherited from parent
-        if let Some(extensions) = &structure_def.extension {
-            let filtered: Vec<serde_json::Value> = extensions
-                .iter()
-                .filter(|ext| {
-                    // Extract URL from extension object
-                    if let Some(url) = ext.get("url").and_then(|u| u.as_str()) {
-                        !UNINHERITED_EXTENSIONS.contains(&url)
-                    } else {
-                        true // Keep extensions without URL
-                    }
-                })
-                .cloned()
-                .collect();
-
-            structure_def.extension = if filtered.is_empty() {
-                None
-            } else {
-                Some(filtered)
-            };
-        }
+        filter_parent_extensions(structure_def);
 
         // STEP 3b: Sort extensions deterministically by URL for stable output
         if let Some(exts) = structure_def.extension.as_mut() {
@@ -1385,22 +1552,20 @@ impl ProfileExporter {
         // STEP 4: Set new metadata from profile
         structure_def.name = profile_name.clone();
 
-        // Use id for URL if present, otherwise convert name to kebab-case (SUSHI behavior)
-        let profile_id = profile
-            .id()
-            .and_then(|id_clause| id_clause.value())
-            .unwrap_or_else(|| camel_to_kebab(&profile_name));
-        structure_def.url = format!("{}/StructureDefinition/{}", self.base_url, profile_id);
-
-        // Set derivation
+        let header_id = profile.id().and_then(|id| id.value()).unwrap_or_else(|| {
+            if self.sushi_metadata {
+                profile_name.clone()
+            } else {
+                camel_to_kebab(&profile_name)
+            }
+        });
+        structure_def.url = format!("{}/StructureDefinition/{}", self.base_url, header_id);
+        structure_def.id = Some(if self.sushi_metadata {
+            sushi_id(&header_id)
+        } else {
+            header_id
+        });
         structure_def.derivation = Some("constraint".to_string());
-
-        // base_definition should point to parent, not self
-        // (this will be set correctly when getting base definition)
-
-        // ALWAYS set the id - either from explicit Id: clause or derived from name
-        // BUG FIX: Previously only set if Id: clause was present, leaving parent's id
-        structure_def.id = Some(profile_id.clone());
 
         // Set title
         if let Some(title_clause) = profile.title() {
@@ -2330,29 +2495,8 @@ impl ProfileExporter {
             return self.apply_extension_to_structure(structure_def, field, value);
         }
 
-        match field {
-            "version" => {
-                structure_def.version = Some(value.trim_matches('"').to_string());
-            }
-            "status" => {
-                // Remove # prefix if present
-                let status_value = value.trim_start_matches('#').trim_matches('"');
-                structure_def.status = status_value.to_string();
-            }
-            "experimental" => {
-                structure_def.experimental = Some(value == "true");
-            }
-            "publisher" => {
-                structure_def.publisher = Some(value.trim_matches('"').to_string());
-            }
-            "description" => {
-                structure_def.description = Some(value.trim_matches('"').to_string());
-            }
-            _ => {
-                debug!("Unhandled structure field in caret rule: {}", field);
-                // Note: purpose, copyright, and other fields may not be
-                // available in the current StructureDefinition struct
-            }
+        if !apply_scalar_caret(structure_def, field, value, self.sushi_metadata) {
+            debug!("Unhandled structure field in caret rule: {}", field);
         }
         Ok(())
     }
@@ -2750,6 +2894,171 @@ impl ProfileExporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_patterns_enforce_fhir_primitive_limits() {
+        for (ty, raw, key, expected) in [
+            (
+                "integer",
+                "-2147483648",
+                "patternInteger",
+                serde_json::json!(i32::MIN),
+            ),
+            (
+                "integer",
+                "2147483647",
+                "patternInteger",
+                serde_json::json!(i32::MAX),
+            ),
+            (
+                "unsignedInt",
+                "0",
+                "patternUnsignedInt",
+                serde_json::json!(0),
+            ),
+            (
+                "unsignedInt",
+                "2147483647",
+                "patternUnsignedInt",
+                serde_json::json!(i32::MAX),
+            ),
+            (
+                "positiveInt",
+                "1",
+                "patternPositiveInt",
+                serde_json::json!(1),
+            ),
+            (
+                "positiveInt",
+                "2147483647",
+                "patternPositiveInt",
+                serde_json::json!(i32::MAX),
+            ),
+            ("decimal", "1990", "patternDecimal", serde_json::json!(1990)),
+            ("date", "1990", "patternDate", serde_json::json!("1990")),
+            (
+                "dateTime",
+                "0001",
+                "patternDateTime",
+                serde_json::json!("0001"),
+            ),
+            (
+                "integer64",
+                "9223372036854775807",
+                "patternInteger64",
+                serde_json::json!("9223372036854775807"),
+            ),
+        ] {
+            assert_eq!(
+                numeric_pattern("field", ty, raw).unwrap(),
+                Some((key, expected))
+            );
+        }
+        for (ty, raw) in [
+            ("integer", "-2147483649"),
+            ("integer", "2147483648"),
+            ("integer", "1.5"),
+            ("unsignedInt", "-1"),
+            ("unsignedInt", "2147483648"),
+            ("positiveInt", "0"),
+            ("positiveInt", "2147483648"),
+            ("integer", "9223372036854775808123"),
+            ("date", "0000"),
+            ("dateTime", "12345"),
+            ("boolean", "1"),
+        ] {
+            assert!(
+                matches!(
+                    numeric_pattern("field", ty, raw),
+                    Err(ExportError::InvalidValue(_))
+                ),
+                "{ty}: {raw}"
+            );
+        }
+        assert_eq!(numeric_pattern("field", "date", "1990-12").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn profile_numbers_use_the_parent_schema_in_both_export_modes() {
+        use crate::{
+            CanonicalFacade, CanonicalOptions, FhirRelease, Package,
+            canonical::CanonicalManagerConfig,
+            cst::{ast::AstNode, parse_fsh},
+        };
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let facade = CanonicalFacade::new(CanonicalOptions {
+            config: Some(CanonicalManagerConfig::test_config(tmp.path())),
+            auto_install_core: false,
+            quick_init: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let session = Arc::new(facade.session([FhirRelease::R4]).await.unwrap());
+        let mut package = Package::new();
+        for (ty, field, code) in [
+            ("Patient", "birthDate", "date"),
+            ("ContactPoint", "rank", "positiveInt"),
+            ("Bundle", "total", "unsignedInt"),
+        ] {
+            let url = format!("http://hl7.org/fhir/StructureDefinition/{ty}");
+            let path = format!("{ty}.{field}");
+            let parent = json!({
+                "resourceType":"StructureDefinition","url":url,"id":ty,"name":ty,
+                "status":"active","abstract":false,"type":ty,"kind":"resource",
+                "snapshot":{"element":[{"id":ty,"path":ty},
+                    {"id":path,"path":path,"type":[{"code":code}]}]}
+            });
+            package.add_resource(url, parent);
+        }
+        let package = Arc::new(tokio::sync::RwLock::new(package));
+        let mut exporter = ProfileExporter::new(
+            session,
+            "https://example.org".into(),
+            None,
+            None,
+            None,
+            crate::semantic::AliasTable::new(),
+            package,
+        )
+        .await
+        .unwrap();
+        exporter.set_generate_snapshots(true);
+        let parse = |parent: &str, assignment: &str| {
+            let src = format!("Profile: Demo\nParent: {parent}\n* {assignment}\n");
+            let (root, lex, errors) = parse_fsh(&src);
+            assert!(lex.is_empty() && errors.is_empty(), "{lex:?} {errors:?}");
+            root.children().find_map(Profile::cast).unwrap()
+        };
+        for sushi in [false, true] {
+            if sushi {
+                exporter = exporter.with_sushi_metadata();
+            }
+            for (ty, rule) in [
+                ("Bundle", "total = 2147483648"),
+                ("ContactPoint", "rank = 0"),
+            ] {
+                assert!(matches!(
+                    exporter.export(&parse(ty, rule)).await,
+                    Err(ExportError::InvalidValue(_))
+                ));
+            }
+            for (ty, rule, key, expected) in [
+                ("Patient", "birthDate = 1990", "patternDate", json!("1990")),
+                ("Bundle", "total = 0", "patternUnsignedInt", json!(0)),
+                ("ContactPoint", "rank = 1", "patternPositiveInt", json!(1)),
+            ] {
+                let sd = exporter.export(&parse(ty, rule)).await.unwrap();
+                let diff = sd.differential.as_ref().unwrap().element.last().unwrap();
+                let snap = sd.find_element(&diff.path).unwrap();
+                assert_eq!(diff.pattern, snap.pattern);
+                let pattern = diff.pattern.as_ref().unwrap();
+                assert_eq!(pattern.len(), 1);
+                assert_eq!(pattern[key], expected);
+            }
+        }
+    }
 
     // NOTE: These tests are disabled because they require a real session
     // They should be moved to integration tests

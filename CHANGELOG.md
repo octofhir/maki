@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-31
+
+### Added
+- Compile related profiles and extensions from memory using
+  `maki_core::export::profile_compiler::compile_profiles` and a local FHIR
+  core package. Return a source diagnostic if a rule cannot be reproduced.
+- Opt into SUSHI metadata conventions with `with_sushi_metadata()` on the
+  profile and extension exporters. Existing CLI defaults are unchanged.
+
+### Fixed
+- Parse `Parent: Extension` and distinguish the word `or` from letters in
+  a reference target such as `Reference(CorePatient)`.
+- Keep full paths, parameters and modifiers when collecting RuleSets.
+  Avoid a parser loop on multiline insert arguments.
+- Apply FHIR integer bounds to numeric assignments on known element types
+  and preserve a year on date and dateTime fields.
+- In the in-memory compiler, prevent child profiles from relaxing inherited
+  cardinalities, Must Support or binding strength and adding slices where
+  their parent closed slicing. Preserve explicit Must Support on slice children.
+- Keep type slices for typed choices and exclude nested extensions when
+  a simple extension constrains its value.
+
 ## [0.0.8] - 2026-12-30
 
 ### Changed

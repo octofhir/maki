@@ -40,6 +40,7 @@ pub mod mapping_exporter;
 pub mod menu_generator;
 pub mod package_json;
 pub mod predefined_resources;
+pub mod profile_compiler;
 pub mod profile_exporter;
 pub mod ruleset_integration;
 pub mod snapshot;

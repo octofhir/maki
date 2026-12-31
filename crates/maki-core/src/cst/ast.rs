@@ -2496,21 +2496,40 @@ impl OnlyRule {
     /// Get the allowed types
     /// Example: "String" or "String or Integer"
     pub fn types(&self) -> Vec<String> {
-        let text = self.syntax.text().to_string();
-
-        // Remove "only" keyword
-        let after_only = text
-            .trim_start()
-            .strip_prefix("only")
-            .unwrap_or(&text)
-            .trim();
-
-        // Split by "or" keyword
-        after_only
-            .split("or")
-            .map(|t| t.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
+        // Reference and CodeableReference can contain their own target
+        // alternatives. A top-level 'or' separates types, never characters
+        // inside a profile name or a canonical URL.
+        let mut types = Vec::new();
+        let mut current = String::new();
+        let mut depth = 0usize;
+        for token in self
+            .syntax
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+        {
+            match token.kind() {
+                FshSyntaxKind::OnlyKw => continue,
+                FshSyntaxKind::CommentLine | FshSyntaxKind::CommentBlock => {
+                    current.push(' ');
+                    continue;
+                }
+                FshSyntaxKind::LParen => depth += 1,
+                FshSyntaxKind::RParen => depth = depth.saturating_sub(1),
+                FshSyntaxKind::OrKw if depth == 0 => {
+                    if !current.trim().is_empty() {
+                        types.push(current.trim().to_owned());
+                    }
+                    current.clear();
+                    continue;
+                }
+                _ => {}
+            }
+            current.push_str(token.text());
+        }
+        if !current.trim().is_empty() {
+            types.push(current.trim().to_owned());
+        }
+        types
     }
 }
 
@@ -3215,6 +3234,15 @@ impl InsertRuleArguments {
         for element in self.syntax.children_with_tokens() {
             if let Some(token) = element.into_token() {
                 match token.kind() {
+                    FshSyntaxKind::LParen | FshSyntaxKind::RParen => continue,
+                    FshSyntaxKind::BracketedParamToken => {
+                        let text = token.text();
+                        current.push_str(
+                            text.strip_prefix("[[")
+                                .and_then(|s| s.strip_suffix("]]"))
+                                .unwrap_or(text),
+                        );
+                    }
                     FshSyntaxKind::Comma => {
                         if !current.trim().is_empty() {
                             items.push(current.trim().to_string());
@@ -3318,10 +3346,15 @@ impl RuleSetDef {
     pub fn parameters(&self) -> Vec<String> {
         child_of_kind(&self.syntax, FshSyntaxKind::ParameterList)
             .map(|node| {
-                node.children_with_tokens()
-                    .filter_map(|c| c.into_token())
-                    .filter(|t| t.kind() == FshSyntaxKind::Ident)
-                    .map(|t| t.text().to_string())
+                node.children()
+                    .filter(|param| param.kind() == FshSyntaxKind::Parameter)
+                    .filter_map(|param| {
+                        param
+                            .children_with_tokens()
+                            .filter_map(|e| e.into_token())
+                            .find(|token| !token.kind().is_trivia())
+                    })
+                    .map(|token| token.text().trim().to_owned())
                     .collect()
             })
             .unwrap_or_default()

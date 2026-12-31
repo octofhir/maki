@@ -3,8 +3,8 @@
 //! This module integrates the semantic::ruleset expander with the build pipeline,
 //! extracting RuleSets from parsed FSH files and expanding insert statements.
 
-use crate::cst::FshSyntaxNode;
-use crate::cst::ast::{AstNode, Document, InsertRule, Rule};
+use crate::cst::ast::{AstNode, Document, InsertRule, Path};
+use crate::cst::{FshSyntaxKind, FshSyntaxNode};
 use crate::semantic::ruleset::{RuleSet, RuleSetError, RuleSetExpander, RuleSetInsert};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -81,7 +81,7 @@ impl RuleSetProcessor {
             };
 
             let params = rs.parameters();
-            let rules: Vec<String> = rs.rules().map(|r| Self::serialize_rule(&r)).collect();
+            let rules = Self::rule_texts(rs.syntax());
             let range = rs.syntax().text_range();
 
             let ruleset = RuleSet {
@@ -99,19 +99,55 @@ impl RuleSetProcessor {
         Ok(())
     }
 
-    fn serialize_rule(rule: &Rule) -> String {
-        match rule {
-            Rule::FixedValue(fv) => {
-                if let Some(path) = fv.path().map(|p| p.as_string())
-                    && let Some(value) = fv.value()
+    // In the lossless CST the leading '*' and path are siblings of the
+    // typed rule. Template fragments and modifiers can also be siblings.
+    // Collect through the next rule marker, preserving the entire expression.
+    fn rule_texts(node: &FshSyntaxNode) -> Vec<String> {
+        let mut rules = Vec::new();
+        let mut current = String::new();
+        for part in node.children_with_tokens() {
+            if part.kind() == FshSyntaxKind::Asterisk
+                && (current.is_empty()
+                    || current
+                        .trim_end_matches([' ', '\t'])
+                        .ends_with(['\r', '\n']))
+            {
+                if !current.is_empty() {
+                    rules.push(current.trim_end().to_owned());
+                    current.clear();
+                }
+                current.push('*');
+            } else if !current.is_empty() {
+                if let Some(child) = part.as_node() {
+                    if let Some(path) = Path::cast(child.clone().into()) {
+                        current.push_str(&path.as_string());
+                    } else {
+                        for token in child
+                            .descendants_with_tokens()
+                            .filter_map(|e| e.into_token())
+                        {
+                            if !matches!(
+                                token.kind(),
+                                FshSyntaxKind::CommentLine | FshSyntaxKind::CommentBlock
+                            ) {
+                                current.push_str(token.text());
+                            }
+                        }
+                    }
+                } else if let Some(token) = part.as_token()
+                    && !matches!(
+                        token.kind(),
+                        FshSyntaxKind::CommentLine | FshSyntaxKind::CommentBlock
+                    )
                 {
-                    format!("* {} = {}", path, value)
-                } else {
-                    rule.syntax().text().to_string()
+                    current.push_str(token.text());
                 }
             }
-            _ => rule.syntax().text().to_string(),
         }
+        if !current.is_empty() {
+            rules.push(current.trim_end().to_owned());
+        }
+        rules
     }
 
     /// Expand insert rules in all entities (Phase 1b)

@@ -728,18 +728,23 @@ impl<'a> Parser<'a> {
         self.builder.start_node(FshSyntaxKind::InsertRuleArgs);
 
         self.expect(FshSyntaxKind::LParen);
-        self.consume_trivia();
+        self.consume_trivia_and_newlines();
 
         // Parse arguments
         while !self.at_end() && !self.at(FshSyntaxKind::RParen) {
             // Parse argument value - can be various types
+            let start = self.pos;
             self.parse_insert_argument();
+            if self.pos == start && !self.at(FshSyntaxKind::Comma) {
+                // Stop at an unexpected token so expect(RParen) can report it.
+                break;
+            }
 
             // Comma separator between arguments
             if self.at(FshSyntaxKind::Comma) {
                 self.add_current_token();
                 self.advance();
-                self.consume_trivia();
+                self.consume_trivia_and_newlines();
             }
         }
 
@@ -995,23 +1000,9 @@ impl<'a> Parser<'a> {
         self.expect(FshSyntaxKind::Colon);
         self.consume_trivia();
 
-        // Parent can be a simple name or a canonical URL. Be permissive and
-        // consume everything up to the end of the line/next definition to
-        // support URLs like http://hl7.org/fhir/uv/genomics-reporting/StructureDefinition/genomics-report.
-        while !self.at_end() {
-            if self.at(FshSyntaxKind::Newline) {
-                self.add_current_token();
-                self.advance();
-                break;
-            }
-            if self.at_definition_keyword() {
-                break;
-            }
-            if self.at_trivia() {
-                self.consume_trivia();
-                continue;
-            }
-
+        // A type such as Extension, ValueSet or Resource can also be a
+        // declaration keyword. Here it is a parent value until the line ends.
+        while !self.at_end() && !self.at(FshSyntaxKind::Newline) {
             self.add_current_token();
             self.advance();
         }
@@ -1502,6 +1493,20 @@ impl<'a> Parser<'a> {
                 self.pos = checkpoint;
                 self.parse_ratio_value();
             }
+        } else if matches!(
+            self.current_kind(),
+            FshSyntaxKind::Plus | FshSyntaxKind::Minus
+        ) && self
+            .tokens
+            .get(self.pos + 1)
+            .is_some_and(|t| matches!(t.kind, FshSyntaxKind::Integer | FshSyntaxKind::Decimal))
+        {
+            // Keep the sign in the value node. A sign followed by whitespace
+            // or a new rule is not a numeric literal.
+            self.add_current_token();
+            self.advance();
+            self.add_current_token();
+            self.advance();
         } else if self.at(FshSyntaxKind::Integer) || self.at(FshSyntaxKind::Decimal) {
             // Could be: Number, Quantity, or Ratio
             // Lookahead to determine which

@@ -49,6 +49,9 @@
 
 use super::ExportError;
 use super::fhir_types::*;
+use super::profile_exporter::{
+    apply_scalar_caret, clear_parent_metadata, filter_parent_extensions, sushi_id,
+};
 use crate::canonical::DefinitionSession;
 use crate::cst::ast::{
     AstNode, CardRule, ContainsRule, Extension, FixedValueRule, FlagRule, OnlyRule, Rule,
@@ -64,6 +67,7 @@ use tracing::{debug, trace, warn};
 ///
 /// Transforms FSH Extension AST nodes into FHIR StructureDefinition resources.
 pub struct ExtensionExporter {
+    sushi_metadata: bool,
     /// Session for resolving FHIR definitions
     session: Arc<DefinitionSession>,
     /// Path resolver for finding elements
@@ -109,11 +113,20 @@ impl ExtensionExporter {
         let path_resolver = Arc::new(PathResolver::new(session.clone()));
 
         Ok(Self {
+            sushi_metadata: false,
             session,
             path_resolver,
             base_url,
             version,
         })
+    }
+
+    /// Apply SUSHI header ids, scalar root caret rules and parent metadata
+    /// filtering before fixing the extension URL.
+    #[must_use]
+    pub fn with_sushi_metadata(mut self) -> Self {
+        self.sushi_metadata = true;
+        self
     }
 
     /// Export an Extension to StructureDefinition
@@ -243,7 +256,6 @@ impl ExtensionExporter {
 
         // Update metadata fields with proper extension configuration
         structure_def.name = extension_name.clone();
-        structure_def.id = Some(canonical_id.clone());
         structure_def.url = format!("{}/StructureDefinition/{}", self.base_url, canonical_id);
         structure_def.kind = StructureDefinitionKind::ComplexType;
         structure_def.type_field = "Extension".to_string();
@@ -252,8 +264,15 @@ impl ExtensionExporter {
         structure_def.derivation = Some("constraint".to_string());
         structure_def.is_abstract = false;
 
-        // Set status to active for extensions
-        structure_def.status = "active".to_string();
+        if self.sushi_metadata {
+            clear_parent_metadata(structure_def);
+            filter_parent_extensions(structure_def);
+            structure_def.id = Some(sushi_id(&canonical_id));
+            structure_def.status = "draft".to_string();
+        } else {
+            structure_def.id = Some(canonical_id);
+            structure_def.status = "active".to_string();
+        }
 
         if let Some(title_clause) = extension.title()
             && let Some(title) = title_clause.value()
@@ -1409,6 +1428,23 @@ impl ExtensionExporter {
         structure_def: &mut StructureDefinition,
         rule: &Rule,
     ) -> Result<(), ExportError> {
+        if self.sushi_metadata {
+            let caret = match rule {
+                Rule::CaretValue(caret) if caret.element_path().is_none() => {
+                    caret.field().zip(caret.value())
+                }
+                Rule::FixedValue(fixed) => fixed
+                    .path()
+                    .and_then(|path| path.as_string().strip_prefix('^').map(str::to_owned))
+                    .zip(fixed.value()),
+                _ => None,
+            };
+            if let Some((field, value)) = caret
+                && apply_scalar_caret(structure_def, &field, &value, self.sushi_metadata)
+            {
+                return Ok(());
+            }
+        }
         match rule {
             Rule::Card(card_rule) => self.apply_cardinality_rule(structure_def, card_rule).await,
             Rule::Flag(flag_rule) => self.apply_flag_rule(structure_def, flag_rule).await,

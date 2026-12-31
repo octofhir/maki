@@ -4,11 +4,47 @@ MAKI parses FHIR Shorthand (FSH) and exports FHIR resources from projects.
 All Maki crates share the CLI version. To use the full library from GitHub:
 
 ```toml
-maki-core = { git = "https://github.com/octofhir/maki", tag = "v0.0.8" }
+maki-core = { git = "https://github.com/octofhir/maki", tag = "v0.0.9" }
 ```
 
 Set `default-features = false`
 to use the parser without the `project` feature and its package manager.
+
+## Compile profiles from memory
+
+Use `compile_profiles` inside a Tokio runtime to compile related files against
+one local FHIR release. Pass the unpacked directory containing `package.json`
+and the core StructureDefinitions. Files are read from that package only.
+The compiler creates a temporary package index and leaves the input untouched.
+
+```rust
+use maki_core::export::profile_compiler::{compile_profiles, ProfileRequest, ProfileSource};
+use std::path::Path;
+
+async fn example(core: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let profiles = compile_profiles(ProfileRequest {
+        canonical: "https://example.org/fhir".into(),
+        fhir_version: "4.0.1".into(),
+        files: vec![ProfileSource {
+            name: "patient.fsh".into(),
+            text: "Profile: ClinicPatient\nParent: Patient\n* name MS".into(),
+        }],
+    }, core).await?;
+    assert_eq!(profiles[0]["id"], "ClinicPatient");
+    Ok(())
+}
+```
+
+The result contains differential StructureDefinitions in dependency order.
+An error rejects the whole batch. When available, `file` indexes the input
+array from zero and `line` counts from one in the original file.
+
+Supported inputs include resource profiles, simple extensions, local parents,
+aliases, single-line rules, simple RuleSet insertions and invariants. For nested
+paths, use two spaces per level. Supply a matching R4 (4.0.1), R5 (5.0.0) or
+R6 (6.0.0-ballot5) package. External dependencies, nested inserts, complex
+assignments and full IG compilation are outside this API. Use a separate FHIR
+validator to evaluate conformance.
 
 ## Build a project offline
 
