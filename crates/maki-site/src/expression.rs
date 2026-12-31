@@ -41,11 +41,12 @@ fn index<'a>(v: &'a Value, key: &str) -> &'a Value {
 impl ContextData<'_> {
     fn lookup(&self, s: &str) -> Value {
         let s = s.trim();
-        if s.len() >= 2
-            && ((s.starts_with('"') && s.ends_with('"'))
-                || (s.starts_with('\'') && s.ends_with('\'')))
+        // Jekyll's permissive Liquid parser accepts trailing tokens after a
+        // quoted argument (e.g. the separator in US Core's resource list).
+        if let Some(quote @ ('"' | '\'')) = s.chars().next()
+            && let Some((literal, _)) = s[1..].split_once(quote)
         {
-            return Value::String(s[1..s.len() - 1].into());
+            return Value::String(literal.into());
         }
         match s {
             "true" => return json!(true),

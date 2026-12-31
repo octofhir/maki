@@ -265,6 +265,17 @@ impl ContextData<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn permissive_filter_argument() {
+        let mut t = Templates::default();
+        t.add("list", r#"{{ "a" | append: ","s | append: "b" }}"#)
+            .unwrap();
+        assert_eq!(
+            t.render("list", &Value::Null, &Value::Null, &BTreeMap::new())
+                .unwrap(),
+            "a,b"
+        );
+    }
+    #[test]
     fn context_includes_and_markdown() {
         let mut t = Templates::default();
         t.add(
