@@ -23,7 +23,37 @@ pub fn markdown(source: &str) -> String {
     static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]+(~~~+)").unwrap());
     static INLINE_ID: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\{:#([\w.-]+)[^}]*\}").unwrap());
-    let source = FENCE.replace_all(&source, "\n$1");
+    // Liquid loops leave blank lines between raw HTML rows. Under CommonMark
+    // those lines end the HTML block and indented children become code.
+    static CONTAINER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)</?(?:table|ul|ol)\b[^>]*>").unwrap());
+    let mut depth = 0usize;
+    let mut fence = None;
+    let mut normalized = String::new();
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        let marker = trimmed
+            .starts_with("```")
+            .then_some('`')
+            .or_else(|| trimmed.starts_with("~~~").then_some('~'));
+        if marker.is_some() && (fence.is_none() || marker == fence) {
+            fence = if fence.is_none() { marker } else { None };
+        } else if fence.is_none() {
+            if depth > 0 && trimmed.is_empty() {
+                continue;
+            }
+            for tag in CONTAINER.find_iter(line) {
+                depth = if tag.as_str().starts_with("</") {
+                    depth.saturating_sub(1)
+                } else {
+                    depth + 1
+                };
+            }
+        }
+        normalized.push_str(line);
+        normalized.push('\n');
+    }
+    let source = FENCE.replace_all(&normalized, "\n$1");
     let source = INLINE_ID.replace_all(&source, r#"<a id="$1"></a>"#);
     let source = source.replace("{::download=\"true\"}", "");
     let source = ATTR.replace_all(&source, "\n<!--attr:$1-->\n");
@@ -106,6 +136,15 @@ mod tests {
         );
         assert!(html.contains("<h3 id=\"later\">Later</h3>"));
         assert!(html.contains("id=\"search\""));
+    }
+    #[test]
+    fn liquid_list_and_table_items_stay_html() {
+        let html = markdown(
+            "<ul>\n\n         <li><a href=\"page.html\">Page</a></li>\n\n</ul>\n\n<table>\n\n     <tr><td>Test</td></tr>\n</table>\n\n    literal",
+        );
+        assert!(html.contains("<li><a href=\"page.html\">Page</a></li>"));
+        assert!(html.contains("<tr><td>Test</td></tr>"));
+        assert!(html.contains("<pre><code>literal"));
     }
     #[test]
     fn heading_ids_and_tables() {
