@@ -50,6 +50,12 @@ pub fn markdown(source: &str) -> String {
                 };
             }
         }
+        // A Liquid include can end a raw block directly before a Markdown
+        // heading. CommonMark requires a blank line to leave the HTML block.
+        if fence.is_none() && trimmed.starts_with('#') && normalized.trim_end().ends_with("</div>")
+        {
+            normalized.push('\n');
+        }
         normalized.push_str(line);
         normalized.push('\n');
     }
@@ -145,6 +151,12 @@ mod tests {
         assert!(html.contains("<li><a href=\"page.html\">Page</a></li>"));
         assert!(html.contains("<tr><td>Test</td></tr>"));
         assert!(html.contains("<pre><code>literal"));
+    }
+    #[test]
+    fn heading_directly_after_toc_div() {
+        let html = markdown("<div>Index</div>\n### Version\n- url: <https://example.org/v1/>");
+        assert!(html.contains("<h3 id=\"version\">Version</h3>"));
+        assert!(html.contains("href=\"https://example.org/v1/\""));
     }
     #[test]
     fn heading_ids_and_tables() {
